@@ -1,6 +1,6 @@
 # Flight Booking Backend
 
-A flight search and seat booking backend with FastAPI, PostgreSQL and Redis: concurrent seat reservation without overselling, cached flight search, and JWT auth.
+A flight search and seat reservation backend built with FastAPI, PostgreSQL, and Redis. Mainly about reserving seats under concurrent requests without overselling, plus cache-aside queries and JWT auth with logout via Redis.
 
 ## Tech Stack
 
@@ -124,7 +124,7 @@ graph TD
 | :--- | :--- | :--- | :--- |
 | **POST** | `/api/v1/auth/register` | Register a new user account | None |
 | **POST** | `/api/v1/auth/login` | Log in, returns access and refresh tokens | None |
-| **POST** | `/api/v1/auth/logout` | Delete the refresh token in Redis | None |
+| **POST** | `/api/v1/auth/logout` | Delete the refresh token in Redis | **Refresh Token** |
 | **POST** | `/api/v1/auth/refresh` | Get a new access token | None |
 | **GET** | `/api/v1/flights` | Search flights (Cache-Aside, returns `X-Cache-Status` header) | None |
 | **POST** | `/api/v1/orders/reserve` | Reserve a seat (expires after 60s unpaid) | **JWT Access Token** |
@@ -153,7 +153,7 @@ pip install -r requirements.txt
 ```
 
 ### 4. Seed and run
-Seed flights and seats, then start the server:
+Seed a test flight with 30 seats and start the development server:
 ```bash
 python seed.py
 uvicorn main:app --host 0.0.0.0 --port 8080 --reload
