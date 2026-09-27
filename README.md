@@ -128,6 +128,7 @@ graph TD
 | **POST** | `/api/v1/auth/refresh` | Get a new access token | None |
 | **GET** | `/api/v1/flights` | Search flights (Cache-Aside, returns `X-Cache-Status` header) | None |
 | **POST** | `/api/v1/orders/reserve` | Reserve a seat (expires after 60s unpaid) | **JWT Access Token** |
+| **POST** | `/api/v1/orders/{order_id}/pay` | Pay for a pending order | **JWT Access Token** |
 
 ## Local Setup
 
