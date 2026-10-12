@@ -55,21 +55,22 @@ sequenceDiagram
     end
 ```
 
-### 2. Order timeout
+### 2. Timeout queue
 
-Unpaid orders expire after 60 seconds. A background task checks the order; if it's still unpaid it's cancelled in the DB and the seat is released in Redis, with retries if Redis is briefly unavailable.
+Unpaid orders expire after 60 seconds. Instead of in-process sleep tasks (lost on restart), expiry times go into a Redis sorted set (`score = now + 60s`). A worker pops due orders with a Lua script (`ZRANGEBYSCORE` + `ZREM`), cancels them in PostgreSQL and releases the seat with retries.
 
 ```mermaid
 graph TD
-    A[Order Created: Status = Pending] --> B[FastAPI Background Task triggers sleep 60s]
-    B --> C[Fetch Order Status via isolated DB Session]
-    C -->|Status is CONFIRMED/CANCELLED| D[No Action Needed - Exit]
-    C -->|Status is still PENDING| E[Update Order Status to CANCELLED in DB]
-    E --> F[Release Redis Lock: set seat to '0']
-    F -->|Success| G[Lock Released Successfully]
-    F -->|fails| H[retry with backoff]
-    H -->|Attempt 1-3 Success| G
-    H -->|retries used up| I[log ghost lock]
+    A[Order Created: Status = Pending] --> B["Register in Redis ZSet delay queue (score = now + 60s)"]
+    B --> C["Background Worker polls ZSet atomically via Lua script"]
+    C -->|Order Due & Popped| D[Fetch Order Status via isolated DB Session]
+    D -->|Status is CONFIRMED/CANCELLED| E[No Action Needed - Discard]
+    D -->|Status is still PENDING| F[Update Order Status to CANCELLED in DB]
+    F --> G["Release Redis Lock: set seat to '0'"]
+    G -->|Success| H[Lock Released Successfully]
+    G -->|fails| I[retry with backoff]
+    I -->|Attempt 1-3 Success| H
+    I -->|retries used up| J[log ghost lock]
 ```
 
 ## Design Notes
