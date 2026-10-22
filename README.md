@@ -103,6 +103,10 @@ graph TD
 * Login returns an access token (15 min) and a refresh token (7 days).
 * Refresh tokens are stored in Redis (`refresh_token:<token>`). Logout deletes the key, and refresh checks both the signature and that the key still exists.
 
+### 5. Rate limiting
+* Sliding window on a Redis ZSet for `/orders/reserve`.
+* Counts by JWT user ID or client IP; returns 429 with `Retry-After`.
+
 ## Project Structure
 
 * `flight_backend_project/`
@@ -110,6 +114,7 @@ graph TD
     * `api.py`: Flight search and seat reservation routes.
     * `auth_api.py`: User registration, login, logout, and token refresh endpoints.
     * `services.py`: reservation logic, Lua scripts, caching, timeout worker
+    * `rate_limiter.py`: sliding window rate limiter (Redis ZSet)
     * `models.py`: SQLAlchemy models (users, flights, seats, orders) and Pydantic schemas.
     * `auth.py`: bcrypt and JWT helpers
     * `database.py`: DB engine, sessions, Redis pool, settings
@@ -118,6 +123,7 @@ graph TD
     * `tests/`
         * `test_auth.py`: register, login, refresh, logout
         * `test_services.py`: search, reserve, timeouts
+        * `test_rate_limiter.py`: rate limiter tests
 
 ## API
 
