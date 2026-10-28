@@ -44,7 +44,7 @@ sequenceDiagram
         
         alt PG Commit Success
             DB-->>API: Transaction Committed
-            Note over API: schedule timeout task
+            API->>Redis: ZADD order:timeout:zset (60s timeout)
             API-->>Client: HTTP 201 Created (Order Response)
         else PG Commit Failure (Database down / exception)
             DB-->>API: error, rollback
@@ -109,21 +109,23 @@ graph TD
 
 ## Project Structure
 
-* `flight_backend_project/`
-    * `main.py`: app setup, exception handlers, lifespan
-    * `api.py`: Flight search and seat reservation routes.
-    * `auth_api.py`: User registration, login, logout, and token refresh endpoints.
-    * `services.py`: reservation logic, Lua scripts, caching, timeout worker
-    * `rate_limiter.py`: sliding window rate limiter (Redis ZSet)
-    * `models.py`: SQLAlchemy models (users, flights, seats, orders) and Pydantic schemas.
-    * `auth.py`: bcrypt and JWT helpers
-    * `database.py`: DB engine, sessions, Redis pool, settings
-    * `seed.py`: seeds a flight and seats
-    * `stress_test.py`: concurrency test script
-    * `tests/`
-        * `test_auth.py`: register, login, refresh, logout
-        * `test_services.py`: search, reserve, timeouts
-        * `test_rate_limiter.py`: rate limiter tests
+```
+flight_backend_project/
+├── main.py          # FastAPI application, exception handlers, and lifespan
+├── api.py           # Flight search and seat reservation endpoints
+├── auth_api.py      # Registration, login, logout, and token refresh endpoints
+├── services.py      # Reservation logic, Redis Lua scripts, and timeout worker
+├── rate_limiter.py  # Sliding-window rate limiting dependency via Redis ZSet
+├── models.py        # SQLAlchemy models and Pydantic schemas
+├── auth.py          # Password hashing (bcrypt) and JWT utilities
+├── database.py      # Database engines, session makers, and settings
+├── seed.py          # Database seeder initializing flights and seats for testing
+├── stress_test.py   # Concurrency test script for overselling verification
+└── tests/
+    ├── test_auth.py         # Authentication and token lifecycle tests
+    ├── test_services.py     # Unit tests for reservation, locking, and timeout
+    └── test_rate_limiter.py # Unit and integration tests for rate limiting
+```
 
 ## API
 
@@ -133,6 +135,7 @@ graph TD
 | **POST** | `/api/v1/auth/login` | Log in, returns access and refresh tokens | None |
 | **POST** | `/api/v1/auth/logout` | Delete the refresh token in Redis | **Refresh Token** |
 | **POST** | `/api/v1/auth/refresh` | Get a new access token | None |
+| **GET** | `/health` | DB and Redis status | None |
 | **GET** | `/api/v1/flights` | Search flights (Cache-Aside, returns `X-Cache-Status` header) | None |
 | **POST** | `/api/v1/orders/reserve` | Reserve a seat (expires after 60s unpaid) | **JWT Access Token** |
 | **POST** | `/api/v1/orders/{order_id}/pay` | Pay for a pending order | **JWT Access Token** |
@@ -173,25 +176,53 @@ uvicorn main:app --host 0.0.0.0 --port 8000 --reload
 pytest -v
 ```
 
-## Load Test
+## Concurrency Testing
 
-To check that a seat can't be sold twice:
+A script sends concurrent requests for one seat; exactly one should succeed:
 
-1. Run the stress test:
-   ```bash
-   python stress_test.py
-   ```
-2. **What this script does:**
-   - Registers a test user and logs in.
-   - Sends 30 concurrent requests for seat `12A` on flight `AA100`.
-3. **Output:**
-   ```text
-   Starting stress test...
-   [Worker 1] Status: 201 - Reservation Success (Order Created)
-   [Worker 2] Status: 409 - Seat is already reserved or unavailable.
-   [Worker 3] Status: 409 - Seat is already reserved or unavailable.
-   ...
-   [Worker 30] Status: 409 - Seat is already reserved or unavailable.
-   
-   Summary: 1 success, 29 failed (conflict).
-   ```
+```bash
+python stress_test.py
+```
+
+**Test Flow:**
+1. Logs in as `test@example.com` to get a token.
+2. Sends 30 concurrent requests for seat `1A` on flight `00000000-0000-0000-0000-000000000001`.
+3. Checks that exactly 1 request gets 201 and the rest get 409 or 429.
+
+**Sample Output:**
+```text
+============================================================
+  Seat reservation stress test
+============================================================
+  Server:      http://127.0.0.1:8000
+  Flight ID:   00000000-0000-0000-0000-000000000001
+  Seat Code:   1A
+  Concurrency: 30
+  Reset Seat:  No
+============================================================
+
+[1/4] Checking server availability ...
+  Server is online.
+
+[2/4] Skipping seat reset (use --reset to enable).
+
+[3/4] Logging in as test user ...
+  Login OK. Token acquired.
+
+[4/4] Firing 30 concurrent reserve requests ...
+------------------------------------------------------------
+  [OK]  [01] reserved, order_id=...
+  [409] [02] conflict: Seat is already reserved or unavailable.
+  ...
+  [429] [11] rate limited: Too many requests. Please try again later.
+  ...
+============================================================
+  Success:      1
+  Conflict:     9
+  Rate Limited: 20
+  Error:        0
+  Exception:    0
+============================================================
+  PASS: exactly 1 reservation succeeded.
+============================================================
+```
