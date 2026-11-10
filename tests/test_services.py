@@ -158,6 +158,33 @@ class TestReserveSeat:
         status_after_rollback = await redis_client.hget(seat_key, "3C")
         assert status_after_rollback == SeatState.AVAILABLE
 
+    async def test_database_partial_unique_index_prevents_duplicate_active_orders(
+        self, db_session, redis_client
+    ):
+        """If redis gets out of sync, the partial unique index still blocks a second active order."""
+        user1 = await _create_test_user(db_session)
+        user2 = await _create_test_user(db_session)
+        flight = await _create_test_flight(db_session)
+        await _create_test_seat(db_session, flight.id, "5A")
+
+        seat_key = f"flight:{flight.id}:seats"
+        await redis_client.hset(seat_key, "5A", SeatState.AVAILABLE)
+
+        # user 1 gets 5A
+        order1 = await reserve_seat(db_session, redis_client, user1.id, flight.id, "5A")
+        assert order1.status == OrderStatus.PENDING
+
+        # redis gets out of sync and shows 5A as free
+        await redis_client.hset(seat_key, "5A", SeatState.AVAILABLE)
+
+        # user 2 passes the redis check but the unique index blocks the insert
+        with pytest.raises(SeatUnavailableException):
+            await reserve_seat(db_session, redis_client, user2.id, flight.id, "5A")
+
+        # redis is set back to locked
+        seat_status = await redis_client.hget(seat_key, "5A")
+        assert seat_status == SeatState.LOCKED
+
 
 class TestRedisZSetTimeoutQueue:
     async def test_schedule_and_process_expired_orders(self, redis_client):

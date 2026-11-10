@@ -154,6 +154,27 @@ async def reserve_seat(
             seat_code, flight_id, user_id, order.id,
         )
         return order
+    except IntegrityError as exc:
+        await db.rollback()
+        err_msg = str(exc).lower()
+        if "uq_flight_seat_active_order" in err_msg or "unique" in err_msg:
+            logger.warning(
+                "Duplicate active order for seat %s on flight %s: %s",
+                seat_code, flight_id, exc,
+            )
+            # order already in db, sync redis seat to locked
+            await redis.hset(seat_key, seat_code, SeatState.LOCKED)
+            raise SeatUnavailableException(
+                f"Seat {seat_code} on flight {flight_id} is unavailable."
+            ) from exc
+        else:
+            # not booked in db, rollback redis lock
+            logger.error(
+                "Integrity error for seat %s on flight %s, releasing lock: %s",
+                seat_code, flight_id, exc,
+            )
+            await redis.hset(seat_key, seat_code, SeatState.AVAILABLE)
+            raise
     except Exception:
         logger.error(
             "DB commit failed for seat %s on flight %s, releasing lock",
