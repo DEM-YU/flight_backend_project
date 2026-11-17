@@ -1,149 +1,29 @@
 # Flight Booking Backend
 
-A flight search and seat reservation backend built with FastAPI, PostgreSQL, and Redis. Mainly about reserving seats under concurrent requests without overselling, plus cache-aside queries and JWT auth with logout via Redis.
+[![CI](https://github.com/DEM-YU/flight_backend_project/actions/workflows/ci.yml/badge.svg)](https://github.com/DEM-YU/flight_backend_project/actions/workflows/ci.yml)
+
+A flight seat reservation backend built with FastAPI, PostgreSQL, and Redis. It models concurrent seat locking, cache-aside queries, and asynchronous order expiration.
+
+## Scope
+
+This project models the seat reservation and locking step of flight booking, where each seat is a mutually exclusive resource. Real airlines usually track inventory per fare class and assign seat numbers at check-in. Here every seat is locked on its own to keep the concurrency problem simple. It's not a full ticketing system.
 
 ## Tech Stack
 
 | Technology | Role |
 | :--- | :--- |
-| **FastAPI** | Asynchronous web framework (Python 3.12) |
-| **PostgreSQL** | Users, flights, orders |
-| **Redis** | In-memory store for atomic seat locks and route cache |
-| **SQLAlchemy (Async)** | Async ORM for database operations |
-| **PyJWT & Bcrypt** | Password hashing and JWT generation |
+| **FastAPI** (0.111.0) | Asynchronous web framework |
+| **PostgreSQL 15** & **asyncpg** | Relational database with async driver |
+| **SQLAlchemy 2.0** (Async) | Object-relational mapping and schema definitions |
+| **Redis 7** & **redis-py** | Seat locks (Lua), caching, delay queue |
+| **PyJWT** & **Bcrypt** | Token authentication and password hashing |
+| **pytest** & **pytest-asyncio** | Tests against real PostgreSQL and Redis |
 | **Docker Compose** | Local container setup for PostgreSQL and Redis |
 
-## How it works
-
-### 1. Seat reservation
-
-Seat checks and locking happen in Redis with a Lua script instead of the database. If the DB commit fails (connection drop, constraint error), the seat is set back to available in Redis.
-
-```mermaid
-sequenceDiagram
-    autonumber
-    actor Client
-    participant API
-    participant Redis
-    participant DB as PostgreSQL
-
-    Client->>API: POST /api/v1/orders/reserve {flight_id, seat_code}
-    Note over API: Extract user_id from JWT
-    API->>Redis: EVAL RESERVE_SEAT_SCRIPT (Lua check-and-set)
-    alt Seat Not Found (-1)
-        Redis-->>API: Return -1
-        API-->>Client: HTTP 404 (Seat Not Found)
-    else Seat Unavailable (0)
-        Redis-->>API: Return 0
-        API-->>Client: HTTP 409 (Seat Unavailable)
-    else Seat Locked Successfully (1)
-        Redis-->>API: Return 1 (Seat marked '1' in Hash)
-        
-        Note over API: Start PostgreSQL Transaction
-        API->>DB: INSERT INTO orders (id, user_id, flight_id, seat_code, status='Pending')
-        
-        alt PG Commit Success
-            DB-->>API: Transaction Committed
-            API->>Redis: ZADD order:timeout:zset (60s timeout)
-            API-->>Client: HTTP 201 Created (Order Response)
-        else PG Commit Failure (Database down / exception)
-            DB-->>API: error, rollback
-            Note over API: roll back
-            API->>Redis: HSET flight:{id}:seats {seat_code} '0' (Unlock Seat)
-            API-->>Client: HTTP 500 Internal Server Error
-        end
-    end
-```
-
-### 2. Timeout queue
-
-Unpaid orders expire after 60 seconds. Instead of in-process sleep tasks (lost on restart), expiry times go into a Redis sorted set (`score = now + 60s`). A worker pops due orders with a Lua script (`ZRANGEBYSCORE` + `ZREM`), cancels them in PostgreSQL and releases the seat with retries.
-
-```mermaid
-graph TD
-    A[Order Created: Status = Pending] --> B["Register in Redis ZSet delay queue (score = now + 60s)"]
-    B --> C["Background Worker polls ZSet atomically via Lua script"]
-    C -->|Order Due & Popped| D[Fetch Order Status via isolated DB Session]
-    D -->|Status is CONFIRMED/CANCELLED| E[No Action Needed - Discard]
-    D -->|Status is still PENDING| F[Update Order Status to CANCELLED in DB]
-    F --> G["Release Redis Lock: set seat to '0'"]
-    G -->|Success| H[Lock Released Successfully]
-    G -->|fails| I[retry with backoff]
-    I -->|Attempt 1-3 Success| H
-    I -->|retries used up| J[log ghost lock]
-```
-
-## Design Notes
-
-### 1. Seat locking (Lua)
-* `SELECT ... FOR UPDATE` under load means lock contention in the DB, and separate Redis `GET`/`SET` calls can race.
-* Check-and-set runs in one Lua script:
-  ```lua
-  local status = redis.call('HGET', KEYS[1], ARGV[1])
-  if status == false then return -1 end       -- Seat does not exist
-  if status == '0' then 
-      redis.call('HSET', KEYS[1], ARGV[1], '1') -- lock it
-      return 1 
-  else 
-      return 0                                -- Already locked
-  end
-  ```
-  This avoids race conditions and moves lock contention out of PostgreSQL.
-
-### 2. Rolling back the Redis lock
-* If the seat is locked in Redis but the PostgreSQL write fails, the seat stays locked with no order (a "ghost lock").
-* If the commit fails, the transaction is rolled back and an `HSET` puts the seat back to `0`.
-
-### 3. Flight Search Caching (Cache-Aside)
-* Flight search checks Redis first, then PostgreSQL on a miss.
-* TTL is 30 min plus up to ±5 min of jitter so keys don't all expire at once.
-* Empty results are cached for 60s.
-
-### 4. Auth
-* Login returns an access token (15 min) and a refresh token (7 days).
-* Refresh tokens are stored in Redis (`refresh_token:<token>`). Logout deletes the key, and refresh checks both the signature and that the key still exists.
-
-### 5. Rate limiting
-* Sliding window on a Redis ZSet for `/orders/reserve`.
-* Counts by JWT user ID or client IP; returns 429 with `Retry-After`.
-
-## Project Structure
-
-```
-flight_backend_project/
-├── main.py          # FastAPI application, exception handlers, and lifespan
-├── api.py           # Flight search and seat reservation endpoints
-├── auth_api.py      # Registration, login, logout, and token refresh endpoints
-├── services.py      # Reservation logic, Redis Lua scripts, and timeout worker
-├── rate_limiter.py  # Sliding-window rate limiting dependency via Redis ZSet
-├── models.py        # SQLAlchemy models and Pydantic schemas
-├── auth.py          # Password hashing (bcrypt) and JWT utilities
-├── database.py      # Database engines, session makers, and settings
-├── seed.py          # Database seeder initializing flights and seats for testing
-├── stress_test.py   # Concurrency test script for overselling verification
-└── tests/
-    ├── test_auth.py         # Authentication and token lifecycle tests
-    ├── test_services.py     # Unit tests for reservation, locking, and timeout
-    └── test_rate_limiter.py # Unit and integration tests for rate limiting
-```
-
-## API
-
-| Method | Endpoint | Description | Auth Required |
-| :--- | :--- | :--- | :--- |
-| **POST** | `/api/v1/auth/register` | Register a new user account | None |
-| **POST** | `/api/v1/auth/login` | Log in, returns access and refresh tokens | None |
-| **POST** | `/api/v1/auth/logout` | Delete the refresh token in Redis | **Refresh Token** |
-| **POST** | `/api/v1/auth/refresh` | Get a new access token | None |
-| **GET** | `/health` | DB and Redis status | None |
-| **GET** | `/api/v1/flights` | Search flights (Cache-Aside, returns `X-Cache-Status` header) | None |
-| **POST** | `/api/v1/orders/reserve` | Reserve a seat (expires after 60s unpaid) | **JWT Access Token** |
-| **POST** | `/api/v1/orders/{order_id}/pay` | Pay for a pending order | **JWT Access Token** |
-
-## Local Setup
+## Quick Start
 
 ### Prerequisites
-* Docker & Docker Compose
+* Docker and Docker Compose
 * Python 3.12+
 
 ### 1. Start Postgres and Redis
@@ -163,66 +43,121 @@ source venv/bin/activate
 pip install -r requirements.txt
 ```
 
-### 4. Seed and run
-Seed a test flight with 30 seats and start the development server:
+### 4. Seed data
+Populate the database with a flight, 100 seats, and 1,000 user accounts:
 ```bash
 python seed.py
-uvicorn main:app --host 0.0.0.0 --port 8000 --reload
+```
+
+### 5. Run the server
+```bash
+uvicorn main:app --port 8000
+# add --reload for local dev
 ```
 * API docs: `http://localhost:8000/docs`
 
-### 5. Run Tests
+### 6. Run tests
 ```bash
 pytest -v
 ```
 
-## Concurrency Testing
+## API Overview
 
-A script sends concurrent requests for one seat; exactly one should succeed:
+| Method | Path | Auth Required | Description |
+| :--- | :--- | :--- | :--- |
+| **POST** | `/api/v1/auth/register` | None | Register a new user with email and password |
+| **POST** | `/api/v1/auth/login` | None | Log in, returns access and refresh tokens |
+| **POST** | `/api/v1/auth/refresh` | Refresh Token | Get a new access token |
+| **POST** | `/api/v1/auth/logout` | Refresh Token | Invalidate the refresh token in Redis |
+| **GET** | `/health` | None | DB and Redis status |
+| **GET** | `/api/v1/flights` | None | Search flights by departure, arrival, and travel date |
+| **GET** | `/api/v1/flights/{flight_id}/seats` | None | Seat map with availability |
+| **POST** | `/api/v1/orders/reserve` | JWT Access Token | Reserve a seat (expires after 60s unpaid) |
+| **POST** | `/api/v1/orders/{order_id}/pay` | JWT Access Token | Pay for a pending order |
+| **POST** | `/api/v1/orders/{order_id}/cancel` | JWT Access Token | Cancel a pending order and free the seat |
 
-```bash
-python stress_test.py
+## Design Notes
+
+### 1. Seat Locking
+Seat checks and locking run in a Redis Lua script that checks the seat is `0` and sets it to `1` in one round-trip, so conflicting requests are rejected before they reach PostgreSQL. If the order insert fails, the seat is set back to `0`. As a backstop, a partial unique index on `(flight_id, seat_code)` for `Pending`/`Confirmed` orders rejects a second active order if Redis is ever wrong.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Client
+    participant API
+    participant Redis
+    participant DB as PostgreSQL
+
+    Client->>API: POST /api/v1/orders/reserve {flight_id, seat_code}
+    API->>Redis: EVAL RESERVE_SEAT_SCRIPT (Lua check-and-set)
+    alt Seat Not Found (-1)
+        Redis-->>API: Return -1
+        API-->>Client: HTTP 404 (Seat Not Found)
+    else Seat Unavailable (0)
+        Redis-->>API: Return 0
+        API-->>Client: HTTP 409 (Seat Unavailable)
+    else Seat Locked Successfully (1)
+        Redis-->>API: Return 1
+        API->>DB: INSERT INTO orders (status='Pending')
+        alt PG Commit Success
+            DB-->>API: Committed
+            API->>Redis: ZADD order:timeout:zset (60s timeout)
+            API-->>Client: HTTP 201 Created
+        else PG Commit Failure (Exception / Duplicate)
+            DB-->>API: Rollback
+            API->>Redis: HSET flight:{id}:seats {seat_code} '0' (release)
+            API-->>Client: HTTP 409 or 500
+        end
+    end
 ```
 
-**Test Flow:**
-1. Logs in as `test@example.com` to get a token.
-2. Sends 30 concurrent requests for seat `1A` on flight `00000000-0000-0000-0000-000000000001`.
-3. Checks that exactly 1 request gets 201 and the rest get 409 or 429.
+### 2. Pay vs. cancel
+Pay and timeout cancel both run a conditional update (`UPDATE orders SET status = ... WHERE id = :id AND status = 'Pending'`) and check the rowcount, so only one of them can win. The worker only releases the seat if its update changed a row, so a paid seat can't be reopened. After a successful payment the task is removed from the queue with `ZREM`.
 
-**Sample Output:**
-```text
-============================================================
-  Seat reservation stress test
-============================================================
-  Server:      http://127.0.0.1:8000
-  Flight ID:   00000000-0000-0000-0000-000000000001
-  Seat Code:   1A
-  Concurrency: 30
-  Reset Seat:  No
-============================================================
+### 3. Timeout Delay Queue
+Unpaid orders go into a Redis sorted set (`order:timeout:zset`) with score = now + 60s. A worker polls it and pops due tasks with a Lua script (`ZRANGEBYSCORE` + `ZREM`), so two workers never get the same task. Releasing a seat is retried three times with backoff before it's logged. No in-memory timers, so nothing is lost on restart; cancellation can be up to ~1s late.
 
-[1/4] Checking server availability ...
-  Server is online.
-
-[2/4] Skipping seat reset (use --reset to enable).
-
-[3/4] Logging in as test user ...
-  Login OK. Token acquired.
-
-[4/4] Firing 30 concurrent reserve requests ...
-------------------------------------------------------------
-  [OK]  [01] reserved, order_id=...
-  [409] [02] conflict: Seat is already reserved or unavailable.
-  ...
-  [429] [11] rate limited: Too many requests. Please try again later.
-  ...
-============================================================
-  Success:      1
-  Conflict:     9
-  Rate Limited: 20
-  Error:        0
-  Exception:    0
-============================================================
-  PASS: exactly 1 reservation succeeded.
-============================================================
+```mermaid
+graph TD
+    A[Order Created: Status = Pending] --> B["Add to Redis ZSet with score = now + 60s"]
+    B --> C["Background worker polls ZSet atomically via Lua"]
+    C -->|Due Task Popped| D["Execute conditional update: UPDATE orders SET status='Cancelled' WHERE id=:id AND status='Pending'"]
+    D -->|rowcount == 0: already paid or cancelled| E[Discard - Skip seat release]
+    D -->|rowcount == 1: cancelled successfully| F["Release Redis seat lock: HSET status=0"]
+    F -->|Success| G[Seat released to available]
+    F -->|Failure| H[Retry with backoff up to 3 times]
 ```
+
+### 4. Query Caching
+Flight search results are cached in Redis as JSON for 30 minutes plus up to 5 minutes of random jitter, so cached flights don't all expire together. Empty results are cached for 60s so new flights still show up within a minute. Seat maps are Redis hashes, loaded from PostgreSQL when missing. There's no mutex, so an uncached flight under a spike sends many queries to PostgreSQL until the key exists.
+
+### 5. Authentication and Rate Limiting
+Access tokens last 15 minutes; refresh tokens are kept in Redis for 7 days and logout deletes them, so a logged-out refresh token can't be used even before it expires. `/orders/reserve` has a sliding-window rate limiter on a Redis sorted set. It counts by user ID from the JWT, or by `request.client.host` for anonymous calls, so behind a reverse proxy the proxy headers need to be configured.
+
+## Testing
+
+46 tests: 40 integration tests against real PostgreSQL 15 and Redis 7, and 6 unit tests for password hashing, JWT and client ID parsing. Each test runs inside an outer transaction with savepoints that roll back afterwards, and Redis tests use db 15. GitHub Actions runs the same setup on every push and pull request.
+
+### Concurrency Benchmark Results
+
+Measured locally on an M4 Mac, one uvicorn worker, no `--reload`:
+
+| Mode | Requests | 201 | 409 | 503 | Timeout | P50 (ms) | P99 (ms) |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **regular** (50 users, 1 seat) | 50 | 1 | 49 | 0 | 0 | 16.6 | 20.9 |
+| **extreme** (1,000 users, 1 seat) | 1,000 | 1 | 999 | 0 | 0 | 367.5 | 402.5 |
+| **flash-sale** (1,000 users, 50 seats) | 1,000 | 50 | 950 | 0 | 0 | 771.7 | 891.6 |
+| **pool-exhaust** (60 users, 60 seats) | 60 | 60 | 0 | 0 | 0 | 257.2 | 361.3 |
+| **breakdown** (3,000 users, 1 seat) | 3,000 | 0 | 686 | 1,000 | 1,314 | 1,489.6 | 1,501.2 |
+
+Each mode was run once locally; numbers vary between runs. Single-seat runs (`regular`, `extreme`): exactly 1 success, the rest rejected in Redis. `flash-sale`: all 50 seats sold, 0 duplicate orders in PostgreSQL. `breakdown` (1.5s client timeout): 1,314 timeouts and 1,000 503s, which is about where one worker process tops out.
+
+## Known Limitations
+
+1. **Crash between lock and insert.** If the process is killed after locking in Redis but before the commit, the seat stays locked with no order. The `try/except` rollback can't catch that; it would need a reconciliation job.
+2. **Worker runs in the API process.** It's an `asyncio` task in the web server. Several instances are safe (atomic dequeue), but it can't be scaled or monitored separately.
+3. **No migrations.** Tables and the partial unique index are created at startup; no Alembic.
+4. **No mutex on seat map rebuilds.** A spike on an uncached flight sends many queries to PostgreSQL until the key exists.
+5. **Client IP behind a proxy.** Anonymous rate limiting uses `request.client.host`, so behind a proxy everyone shares the proxy's IP unless `X-Forwarded-For` is handled.
+6. **One worker.** At 3,000 requests at once, the event loop and Redis pool max out (503s and timeouts). Going further needs more workers behind a proxy.
