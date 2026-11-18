@@ -113,7 +113,7 @@ sequenceDiagram
 ```
 
 ### 2. Pay vs. cancel
-Pay and timeout cancel both run a conditional update (`UPDATE orders SET status = ... WHERE id = :id AND status = 'Pending'`) and check the rowcount, so only one of them can win. The worker only releases the seat if its update changed a row, so a paid seat can't be reopened. After a successful payment the task is removed from the queue with `ZREM`.
+Pay and timeout cancel both run a conditional update (`UPDATE orders SET status = ... WHERE id = :id AND status = 'Pending'`) and check the rowcount, so only one of them can win. The worker only releases the seat if its update changed a row, so a paid seat can't be reopened. After a successful payment the seat is set to locked in Redis and the task is removed from the queue with `ZREM`.
 
 ### 3. Timeout Delay Queue
 Unpaid orders go into a Redis sorted set (`order:timeout:zset`) with score = now + 60s. A worker polls it and pops due tasks with a Lua script (`ZRANGEBYSCORE` + `ZREM`), so two workers never get the same task. If the DB cancel fails, the task is re-queued with a 5s delay, up to three times. Releasing a seat is retried three times with backoff before it's logged. No in-memory timers, so nothing is lost on restart; cancellation can be up to ~1s late.
@@ -132,14 +132,14 @@ graph TD
 ```
 
 ### 4. Query Caching
-Flight search results are cached in Redis as JSON for 30 minutes plus up to 5 minutes of random jitter, so cached flights don't all expire together. Empty results are cached for 60s so new flights still show up within a minute. Seat maps are Redis hashes, loaded from PostgreSQL when missing. There's no mutex, so an uncached flight under a spike sends many queries to PostgreSQL until the key exists.
+Flight search results are cached in Redis as JSON for 30 minutes plus up to 5 minutes of random jitter, so cached flights don't all expire together. Empty results are cached for 60s so new flights still show up within a minute. Seat maps are Redis hashes, loaded from PostgreSQL when missing. The load marks seats with pending orders as locked and uses an `HSETNX` Lua script so it can't overwrite newer locks. There's no mutex, so an uncached flight under a spike sends many queries to PostgreSQL until the key exists.
 
 ### 5. Authentication and Rate Limiting
 Access tokens last 15 minutes; refresh tokens are kept in Redis for 7 days and logout deletes them, so a logged-out refresh token can't be used even before it expires. `/orders/reserve` has a sliding-window rate limiter on a Redis sorted set. It counts by user ID from the JWT, or by `request.client.host` for anonymous calls, so behind a reverse proxy the proxy headers need to be configured.
 
 ## Testing
 
-49 tests: 43 integration tests against real PostgreSQL 15 and Redis 7, and 6 unit tests for password hashing, JWT and client ID parsing. Each test runs inside an outer transaction with savepoints that roll back afterwards, and Redis tests use db 15. GitHub Actions runs the same setup on every push and pull request.
+52 tests: 46 integration tests against real PostgreSQL 15 and Redis 7, and 6 unit tests for password hashing, JWT and client ID parsing. Each test runs inside an outer transaction with savepoints that roll back afterwards, and Redis tests use db 15. GitHub Actions runs the same setup on every push and pull request.
 
 ### Concurrency Benchmark Results
 
