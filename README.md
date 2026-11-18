@@ -116,13 +116,15 @@ sequenceDiagram
 Pay and timeout cancel both run a conditional update (`UPDATE orders SET status = ... WHERE id = :id AND status = 'Pending'`) and check the rowcount, so only one of them can win. The worker only releases the seat if its update changed a row, so a paid seat can't be reopened. After a successful payment the task is removed from the queue with `ZREM`.
 
 ### 3. Timeout Delay Queue
-Unpaid orders go into a Redis sorted set (`order:timeout:zset`) with score = now + 60s. A worker polls it and pops due tasks with a Lua script (`ZRANGEBYSCORE` + `ZREM`), so two workers never get the same task. Releasing a seat is retried three times with backoff before it's logged. No in-memory timers, so nothing is lost on restart; cancellation can be up to ~1s late.
+Unpaid orders go into a Redis sorted set (`order:timeout:zset`) with score = now + 60s. A worker polls it and pops due tasks with a Lua script (`ZRANGEBYSCORE` + `ZREM`), so two workers never get the same task. If the DB cancel fails, the task is re-queued with a 5s delay, up to three times. Releasing a seat is retried three times with backoff before it's logged. No in-memory timers, so nothing is lost on restart; cancellation can be up to ~1s late.
 
 ```mermaid
 graph TD
     A[Order Created: Status = Pending] --> B["Add to Redis ZSet with score = now + 60s"]
     B --> C["Background worker polls ZSet atomically via Lua"]
     C -->|Due Task Popped| D["Execute conditional update: UPDATE orders SET status='Cancelled' WHERE id=:id AND status='Pending'"]
+    D -->|DB Exception: transient error| I["Re-queue to Redis ZSet with 5s delay: max 3 retries"]
+    I --> B
     D -->|rowcount == 0: already paid or cancelled| E[Discard - Skip seat release]
     D -->|rowcount == 1: cancelled successfully| F["Release Redis seat lock: HSET status=0"]
     F -->|Success| G[Seat released to available]
@@ -137,7 +139,7 @@ Access tokens last 15 minutes; refresh tokens are kept in Redis for 7 days and l
 
 ## Testing
 
-46 tests: 40 integration tests against real PostgreSQL 15 and Redis 7, and 6 unit tests for password hashing, JWT and client ID parsing. Each test runs inside an outer transaction with savepoints that roll back afterwards, and Redis tests use db 15. GitHub Actions runs the same setup on every push and pull request.
+49 tests: 43 integration tests against real PostgreSQL 15 and Redis 7, and 6 unit tests for password hashing, JWT and client ID parsing. Each test runs inside an outer transaction with savepoints that roll back afterwards, and Redis tests use db 15. GitHub Actions runs the same setup on every push and pull request.
 
 ### Concurrency Benchmark Results
 
