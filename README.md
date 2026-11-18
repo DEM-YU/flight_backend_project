@@ -79,7 +79,7 @@ pytest -v
 ## Design Notes
 
 ### 1. Seat Locking
-Seat checks and locking run in a Redis Lua script that checks the seat is `0` and sets it to `1` in one round-trip, so conflicting requests are rejected before they reach PostgreSQL. If the order insert fails, the seat is set back to `0`. As a backstop, a partial unique index on `(flight_id, seat_code)` for `Pending`/`Confirmed` orders rejects a second active order if Redis is ever wrong.
+Seat checks and locking run in a Redis Lua script that checks the seat is `0` and sets it to `1` in one round-trip, so conflicting requests are rejected before they reach PostgreSQL. If the order insert fails, the seat is set back to `0`. If the order is saved but scheduling its timeout fails, the order is cancelled and the seat released. As a backstop, a partial unique index on `(flight_id, seat_code)` for `Pending`/`Confirmed` orders rejects a second active order if Redis is ever wrong.
 
 ```mermaid
 sequenceDiagram
@@ -103,7 +103,14 @@ sequenceDiagram
         alt PG Commit Success
             DB-->>API: Committed
             API->>Redis: ZADD order:timeout:zset (60s timeout)
-            API-->>Client: HTTP 201 Created
+            alt ZADD Success
+                Redis-->>API: Enqueued
+                API-->>Client: HTTP 201 Created
+            else ZADD Failure
+                API->>DB: UPDATE orders SET status='Cancelled' (cancel)
+                API->>Redis: HSET flight:{id}:seats {seat_code} '0' (release)
+                API-->>Client: HTTP 500 (Internal Server Error)
+            end
         else PG Commit Failure (Exception / Duplicate)
             DB-->>API: Rollback
             API->>Redis: HSET flight:{id}:seats {seat_code} '0' (release)
@@ -113,10 +120,10 @@ sequenceDiagram
 ```
 
 ### 2. Pay vs. cancel
-Pay and timeout cancel both run a conditional update (`UPDATE orders SET status = ... WHERE id = :id AND status = 'Pending'`) and check the rowcount, so only one of them can win. The worker only releases the seat if its update changed a row, so a paid seat can't be reopened. After a successful payment the seat is set to locked in Redis and the task is removed from the queue with `ZREM`.
+Pay, timeout cancel and user cancel all run a conditional update (`UPDATE orders SET status = ... WHERE id = :id AND status = 'Pending'`) and check the rowcount, so only one of them can win. The worker only releases the seat if its update changed a row, so a paid seat can't be reopened. User cancel also removes the task from the timeout queue and releases the seat with three retries (`release_seat_with_retry`). After a successful payment the seat is set to locked in Redis and the task is removed from the queue with `ZREM`.
 
 ### 3. Timeout Delay Queue
-Unpaid orders go into a Redis sorted set (`order:timeout:zset`) with score = now + 60s. A worker polls it and pops due tasks with a Lua script (`ZRANGEBYSCORE` + `ZREM`), so two workers never get the same task. If the DB cancel fails, the task is re-queued with a 5s delay, up to three times. Releasing a seat is retried three times with backoff before it's logged. No in-memory timers, so nothing is lost on restart; cancellation can be up to ~1s late.
+Unpaid orders go into a Redis sorted set (`order:timeout:zset`) with score = now + 60s. A worker polls it and pops due tasks with a Lua script (`ZRANGEBYSCORE` + `ZREM`), so two workers never get the same task. If the DB cancel fails, the task is re-queued with a 5s delay, up to three times. Releasing a seat (from the worker or a user cancel) is retried three times with backoff (`release_seat_with_retry`) before it's logged. No in-memory timers, so nothing is lost on restart; cancellation can be up to ~1s late.
 
 ```mermaid
 graph TD
@@ -139,7 +146,7 @@ Access tokens last 15 minutes; refresh tokens are kept in Redis for 7 days and l
 
 ## Testing
 
-52 tests: 46 integration tests against real PostgreSQL 15 and Redis 7, and 6 unit tests for password hashing, JWT and client ID parsing. Each test runs inside an outer transaction with savepoints that roll back afterwards, and Redis tests use db 15. GitHub Actions runs the same setup on every push and pull request.
+53 tests: 47 integration tests against real PostgreSQL 15 and Redis 7, and 6 unit tests for password hashing, JWT and client ID parsing. Each test runs inside an outer transaction with savepoints that roll back afterwards, and Redis tests use db 15. GitHub Actions runs the same setup on every push and pull request.
 
 ### Concurrency Benchmark Results
 
@@ -157,7 +164,7 @@ Each mode was run once locally; numbers vary between runs. Single-seat runs (`re
 
 ## Known Limitations
 
-1. **Crash between lock and insert.** If the process is killed after locking in Redis but before the commit, the seat stays locked with no order. The `try/except` rollback can't catch that; it would need a reconciliation job.
+1. **Crashes between steps.** If the process is killed after locking in Redis but before the commit, the seat stays locked with no order. If it's killed after the commit but before the timeout task is queued, the order stays `Pending` with nothing to cancel it. The `try/except` rollback only covers errors in a live process, so this needs a reconciliation job or a periodic sweep.
 2. **Worker runs in the API process.** It's an `asyncio` task in the web server. Several instances are safe (atomic dequeue), but it can't be scaled or monitored separately.
 3. **No migrations.** Tables and the partial unique index are created at startup; no Alembic.
 4. **No mutex on seat map rebuilds.** A spike on an uncached flight sends many queries to PostgreSQL until the key exists.
