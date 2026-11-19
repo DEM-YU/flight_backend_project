@@ -32,6 +32,7 @@ docker compose up -d
 ```
 
 ### 2. Set up .env
+Create `.env` from the template (`JWT_SECRET_KEY` is required):
 ```bash
 cp .env.example .env
 ```
@@ -139,14 +140,14 @@ graph TD
 ```
 
 ### 4. Query Caching
-Flight search results are cached in Redis as JSON for 30 minutes plus up to 5 minutes of random jitter, so cached flights don't all expire together. Empty results are cached for 60s so new flights still show up within a minute. Seat maps are Redis hashes, loaded from PostgreSQL when missing. The load marks seats with pending orders as locked and uses an `HSETNX` Lua script so it can't overwrite newer locks. There's no mutex, so an uncached flight under a spike sends many queries to PostgreSQL until the key exists.
+Flight search results are cached in Redis as JSON for 30 minutes plus up to 5 minutes of random jitter, so cached flights don't all expire together. Empty results are cached for 60s so new flights still show up within a minute. Seat maps are Redis hashes, loaded from PostgreSQL when missing. The load marks seats with `Pending` or `Confirmed` orders as locked, and uses an `HSETNX` Lua script so it can't overwrite a lock written while it was running. There's no mutex, so an uncached flight under a spike sends many queries to PostgreSQL until the key exists.
 
 ### 5. Authentication and Rate Limiting
-Access tokens last 15 minutes; refresh tokens are kept in Redis for 7 days and logout deletes them, so a logged-out refresh token can't be used even before it expires. `/orders/reserve` has a sliding-window rate limiter on a Redis sorted set. It counts by user ID from the JWT, or by `request.client.host` for anonymous calls, so behind a reverse proxy the proxy headers need to be configured.
+Access tokens last 15 minutes; refresh tokens are kept in Redis for 7 days and logout deletes them, so a logged-out refresh token can't be used even before it expires. `/orders/reserve` has a sliding-window rate limiter on a Redis sorted set. It counts by user ID from the JWT, or by `X-Forwarded-For` / `request.client.host` for anonymous calls.
 
 ## Testing
 
-53 tests: 47 integration tests against real PostgreSQL 15 and Redis 7, and 6 unit tests for password hashing, JWT and client ID parsing. Each test runs inside an outer transaction with savepoints that roll back afterwards, and Redis tests use db 15. GitHub Actions runs the same setup on every push and pull request.
+Integration tests run against real PostgreSQL 15 and Redis 7; unit tests cover config validation, password hashing, JWT and client ID parsing. Each test runs inside an outer transaction with savepoints that roll back afterwards, and Redis tests use db 15. GitHub Actions runs the same setup on every push and pull request.
 
 ### Concurrency Benchmark Results
 
@@ -167,6 +168,4 @@ Each mode was run once locally; numbers vary between runs. Single-seat runs (`re
 1. **Crashes between steps.** If the process is killed after locking in Redis but before the commit, the seat stays locked with no order. If it's killed after the commit but before the timeout task is queued, the order stays `Pending` with nothing to cancel it. The `try/except` rollback only covers errors in a live process, so this needs a reconciliation job or a periodic sweep.
 2. **Worker runs in the API process.** It's an `asyncio` task in the web server. Several instances are safe (atomic dequeue), but it can't be scaled or monitored separately.
 3. **No migrations.** Tables and the partial unique index are created at startup; no Alembic.
-4. **No mutex on seat map rebuilds.** A spike on an uncached flight sends many queries to PostgreSQL until the key exists.
-5. **Client IP behind a proxy.** Anonymous rate limiting uses `request.client.host`, so behind a proxy everyone shares the proxy's IP unless `X-Forwarded-For` is handled.
-6. **One worker.** At 3,000 requests at once, the event loop and Redis pool max out (503s and timeouts). Going further needs more workers behind a proxy.
+4. **No mutex on seat map rebuilds.** The rebuild uses `HSETNX` so it won't overwrite locks, but there's no singleflight: a spike on an uncached flight sends many queries to PostgreSQL until the key exists.

@@ -346,6 +346,32 @@ class TestReserveSeat:
         seat_status = await redis_client.hget(seat_key, "5A")
         assert seat_status == SeatState.LOCKED
 
+    async def test_reserve_seat_non_active_order_unique_error_rolls_back_lock(
+        self, db_session, redis_client
+    ):
+        """Only uq_flight_seat_active_order marks the seat locked; other integrity
+        errors (even ones mentioning 'unique') put it back to available."""
+        from sqlalchemy.exc import IntegrityError
+
+        user = await _create_test_user(db_session)
+        flight = await _create_test_flight(db_session)
+        await _create_test_seat(db_session, flight.id, "8C")
+
+        seat_key = f"flight:{flight.id}:seats"
+        await redis_client.hset(seat_key, "8C", SeatState.AVAILABLE)
+
+        with patch.object(
+            db_session,
+            "commit",
+            side_effect=IntegrityError("duplicate key value violates unique constraint 'users_email_key'", params={}, orig=Exception()),
+        ):
+            with pytest.raises(IntegrityError):
+                await reserve_seat(db_session, redis_client, user.id, flight.id, "8C")
+
+        # not our index, so the seat goes back to 0
+        seat_status = await redis_client.hget(seat_key, "8C")
+        assert seat_status == SeatState.AVAILABLE
+
     async def test_reserve_seat_compensates_if_timeout_scheduling_fails(
         self, db_session, redis_client, caplog
     ):
@@ -382,54 +408,41 @@ class TestReserveSeat:
 
 
 class TestRedisZSetTimeoutQueue:
-    async def test_schedule_and_process_expired_orders(self, redis_client):
-        from database import AsyncSessionLocal
+    async def test_schedule_and_process_expired_orders(self, db_session, redis_client):
+        user = await _create_test_user(db_session)
+        flight = await _create_test_flight(db_session)
+        seat = await _create_test_seat(db_session, flight.id, "7D")
 
-        async with AsyncSessionLocal() as db:
-            user = await _create_test_user(db)
-            flight = await _create_test_flight(db)
-            seat = await _create_test_seat(db, flight.id, "7D")
+        order = Order(
+            id=uuid.uuid4(),
+            user_id=user.id,
+            flight_id=flight.id,
+            seat_code="7D",
+            status=OrderStatus.PENDING,
+        )
+        db_session.add(order)
+        await db_session.commit()
 
-            order = Order(
-                id=uuid.uuid4(),
-                user_id=user.id,
-                flight_id=flight.id,
-                seat_code="7D",
-                status=OrderStatus.PENDING,
-            )
-            db.add(order)
-            await db.commit()
+        seat_key = f"flight:{flight.id}:seats"
+        await redis_client.hset(seat_key, "7D", SeatState.LOCKED)
 
-        try:
-            seat_key = f"flight:{flight.id}:seats"
-            await redis_client.hset(seat_key, "7D", SeatState.LOCKED)
+        # delay=-1 so it's already due
+        await schedule_order_timeout(redis_client, str(order.id), str(flight.id), "7D", delay=-1)
 
-            # delay=-1 so it's already due
-            await schedule_order_timeout(redis_client, str(order.id), str(flight.id), "7D", delay=-1)
+        zcount = await redis_client.zcard(ORDER_TIMEOUT_QUEUE_KEY)
+        assert zcount >= 1
 
-            zcount = await redis_client.zcard(ORDER_TIMEOUT_QUEUE_KEY)
-            assert zcount >= 1
+        processed_count = await process_expired_orders(redis_client, db=db_session)
+        assert processed_count >= 1
 
-            processed_count = await process_expired_orders(redis_client)
-            assert processed_count >= 1
+        # seat released
+        seat_state = await redis_client.hget(seat_key, "7D")
+        assert seat_state == SeatState.AVAILABLE
 
-            # seat released
-            seat_state = await redis_client.hget(seat_key, "7D")
-            assert seat_state == SeatState.AVAILABLE
-
-            async with AsyncSessionLocal() as db:
-                res = await db.execute(select(Order).where(Order.id == order.id))
-                refreshed_order = res.scalar_one_or_none()
-                assert refreshed_order is not None
-                assert refreshed_order.status == OrderStatus.CANCELLED
-        finally:
-            from sqlalchemy import delete
-            async with AsyncSessionLocal() as db:
-                await db.execute(delete(Order).where(Order.id == order.id))
-                await db.execute(delete(Seat).where(Seat.flight_id == flight.id))
-                await db.execute(delete(Flight).where(Flight.id == flight.id))
-                await db.execute(delete(User).where(User.id == user.id))
-                await db.commit()
+        res = await db_session.execute(select(Order).where(Order.id == order.id))
+        refreshed_order = res.scalar_one_or_none()
+        assert refreshed_order is not None
+        assert refreshed_order.status == OrderStatus.CANCELLED
 
     async def test_process_expired_orders_requeues_with_delay_on_db_failure(self, redis_client):
         """If cancel_expired_order fails, the task goes back into the queue with a delay."""
@@ -675,92 +688,99 @@ class TestPayOrderAPI:
         assert data["status"] == "Confirmed"
         assert data["id"] == str(order.id)
 
+    async def test_pay_endpoint_already_processed_returns_409(self, async_client, db_session):
+        import jwt
+        from database import settings
+
+        user = await _create_test_user(db_session)
+        flight = await _create_test_flight(db_session)
+        await _create_test_seat(db_session, flight.id, "8B", status=0)
+
+        order = Order(
+            id=uuid.uuid4(),
+            user_id=user.id,
+            flight_id=flight.id,
+            seat_code="8B",
+            status=OrderStatus.CANCELLED,
+        )
+        db_session.add(order)
+        await db_session.commit()
+
+        token = jwt.encode(
+            {"sub": str(user.id), "type": "access"},
+            settings.JWT_SECRET_KEY,
+            algorithm=settings.JWT_ALGORITHM,
+        )
+        headers = {"Authorization": f"Bearer {token}"}
+
+        resp = await async_client.post(f"/api/v1/orders/{order.id}/pay", headers=headers)
+        assert resp.status_code == 409
+        assert "already processed or expired" in resp.json()["detail"]
+
 
 class TestPayAndCancelConcurrency:
-    async def test_worker_skips_seat_release_if_order_already_paid(self, redis_client):
+    async def test_worker_skips_seat_release_if_order_already_paid(self, db_session, redis_client):
         """Timeout worker can't release the seat of a paid order."""
-        async with AsyncSessionLocal() as db:
-            user = await _create_test_user(db)
-            flight = await _create_test_flight(db)
-            seat = await _create_test_seat(db, flight.id, "10A", status=0)
-            order = Order(
-                id=uuid.uuid4(),
-                user_id=user.id,
-                flight_id=flight.id,
-                seat_code="10A",
-                status=OrderStatus.PENDING,
-            )
-            db.add(order)
-            await db.commit()
+        user = await _create_test_user(db_session)
+        flight = await _create_test_flight(db_session)
+        seat = await _create_test_seat(db_session, flight.id, "10A", status=0)
+        order = Order(
+            id=uuid.uuid4(),
+            user_id=user.id,
+            flight_id=flight.id,
+            seat_code="10A",
+            status=OrderStatus.PENDING,
+        )
+        db_session.add(order)
+        await db_session.commit()
 
         seat_key = f"flight:{flight.id}:seats"
         await redis_client.hset(seat_key, "10A", SeatState.LOCKED)
 
-        try:
-            # user pays first
-            async with AsyncSessionLocal() as db:
-                await pay_order(db, order.id, user.id)
+        # user pays first
+        await pay_order(db_session, order.id, user.id)
 
-            # worker's update matches no row
-            cancelled = await cancel_expired_order(
-                redis_client, str(order.id), str(flight.id), "10A"
-            )
-            assert cancelled is False
+        # worker's update matches no row
+        cancelled = await cancel_expired_order(
+            redis_client, str(order.id), str(flight.id), "10A", db=db_session
+        )
+        assert cancelled is False
 
-            # seat stays locked
-            redis_seat_status = await redis_client.hget(seat_key, "10A")
-            assert redis_seat_status == SeatState.LOCKED
-        finally:
-            from sqlalchemy import delete
-            async with AsyncSessionLocal() as db:
-                await db.execute(delete(Order).where(Order.id == order.id))
-                await db.execute(delete(Seat).where(Seat.flight_id == flight.id))
-                await db.execute(delete(Flight).where(Flight.id == flight.id))
-                await db.execute(delete(User).where(User.id == user.id))
-                await db.commit()
+        # seat stays locked
+        redis_seat_status = await redis_client.hget(seat_key, "10A")
+        assert redis_seat_status == SeatState.LOCKED
 
-    async def test_pay_fails_if_worker_already_cancelled_order(self, redis_client):
+    async def test_pay_fails_if_worker_already_cancelled_order(self, db_session, redis_client):
         """Payment fails if the timeout worker already cancelled the order."""
-        async with AsyncSessionLocal() as db:
-            user = await _create_test_user(db)
-            flight = await _create_test_flight(db)
-            seat = await _create_test_seat(db, flight.id, "11B", status=0)
-            order = Order(
-                id=uuid.uuid4(),
-                user_id=user.id,
-                flight_id=flight.id,
-                seat_code="11B",
-                status=OrderStatus.PENDING,
-            )
-            db.add(order)
-            await db.commit()
+        user = await _create_test_user(db_session)
+        flight = await _create_test_flight(db_session)
+        seat = await _create_test_seat(db_session, flight.id, "11B", status=0)
+        order = Order(
+            id=uuid.uuid4(),
+            user_id=user.id,
+            flight_id=flight.id,
+            seat_code="11B",
+            status=OrderStatus.PENDING,
+        )
+        db_session.add(order)
+        await db_session.commit()
 
         seat_key = f"flight:{flight.id}:seats"
         await redis_client.hset(seat_key, "11B", SeatState.LOCKED)
 
-        try:
-            # worker cancels first
-            cancelled = await cancel_expired_order(
-                redis_client, str(order.id), str(flight.id), "11B"
-            )
-            assert cancelled is True
+        # worker cancels first
+        cancelled = await cancel_expired_order(
+            redis_client, str(order.id), str(flight.id), "11B", db=db_session
+        )
+        assert cancelled is True
 
-            # seat released
-            redis_seat_status = await redis_client.hget(seat_key, "11B")
-            assert redis_seat_status == SeatState.AVAILABLE
+        # seat released
+        redis_seat_status = await redis_client.hget(seat_key, "11B")
+        assert redis_seat_status == SeatState.AVAILABLE
 
-            # paying afterwards fails
-            async with AsyncSessionLocal() as db:
-                with pytest.raises(InvalidOrderStatusException):
-                    await pay_order(db, order.id, user.id)
-        finally:
-            from sqlalchemy import delete
-            async with AsyncSessionLocal() as db:
-                await db.execute(delete(Order).where(Order.id == order.id))
-                await db.execute(delete(Seat).where(Seat.flight_id == flight.id))
-                await db.execute(delete(Flight).where(Flight.id == flight.id))
-                await db.execute(delete(User).where(User.id == user.id))
-                await db.commit()
+        # paying afterwards fails
+        with pytest.raises(InvalidOrderStatusException):
+            await pay_order(db_session, order.id, user.id)
 
 
 class TestCancelOrderByUser:
@@ -971,3 +991,26 @@ class TestCancelOrderAPI:
 
         resp = await async_client.post(f"/api/v1/orders/{order.id}/cancel", headers=headers)
         assert resp.status_code == 403
+
+
+class TestGlobalExceptionHandler:
+    async def test_redis_timeout_error_returns_503(self, async_client):
+        """Redis TimeoutError returns 503, not 500."""
+        from redis.exceptions import TimeoutError as RedisTimeoutError
+        with patch("api.get_flight_seat_map", side_effect=RedisTimeoutError("Redis socket read timed out")):
+            fake_id = uuid.uuid4()
+            resp = await async_client.get(f"/api/v1/flights/{fake_id}/seats")
+            assert resp.status_code == 503
+            assert "Service temporarily unavailable" in resp.json()["detail"]
+
+
+class TestSettingsSecurity:
+    async def test_settings_fails_fast_without_jwt_secret(self, monkeypatch):
+        """App refuses to start without JWT_SECRET_KEY."""
+        from pydantic import ValidationError
+        from database import Settings
+
+        monkeypatch.delenv("JWT_SECRET_KEY", raising=False)
+        with pytest.raises(ValidationError) as exc_info:
+            Settings(_env_file=None)
+        assert "JWT_SECRET_KEY" in str(exc_info.value)

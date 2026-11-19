@@ -75,7 +75,7 @@ class Order(Base):
     __tablename__ = "orders"
     __table_args__ = (
         Index("ix_order_status_created", "status", "created_at"),
-        # prevent duplicate active orders on the same seat at db level
+        # Prevent double-booking for active orders
         Index(
             "uq_flight_seat_active_order",
             "flight_id",
