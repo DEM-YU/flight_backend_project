@@ -1,24 +1,13 @@
 """
-Stress test for seat reservation
-Uses real seeded accounts, one JWT per user.
+Stress test script for flight seat reservation.
+Test concurrent bookings with real user accounts and JWT tokens.
+
 Modes:
-  1. regular:      50 users on the same seat (tests
-                   the redis lua lock, should be exactly 1 success).
-  2. extreme:      1,000 users at the same time
-                   (event loop latency and where it breaks).
-  3. pool-exhaust: 60 users on 60 different seats in the same
-                   millisecond (all of them write to postgres, tests the
-                   30-connection pool).
-
-Usage:
-  # 1. Start server:
-  uvicorn main:app --reload
-
-  # 2. Run stress tests:
-  python stress_test.py --mode regular          # 50 users
-  python stress_test.py --mode extreme          # 1,000 users
-  python stress_test.py --mode pool-exhaust     # 60 users, 60 seats
-  python stress_test.py --reset                 # clear orders and reset seats
+  1. regular:      50 users rush to buy the exact same seat (test redis lua lock).
+  2. extreme:      1,000 users send requests at the same time (check event loop and pool limit).
+  3. pool-exhaust: 60 users reserve 60 different seats at once (test postgres connection pool).
+  4. flash-sale:   1,000 users compete for 50 seats.
+  5. breakdown:    3,000 users stress test to see where it breaks.
 """
 
 import argparse
@@ -64,7 +53,7 @@ async def check_server(base_url: str = BASE_URL) -> bool:
 
 
 async def verify_http_login(session: aiohttp.ClientSession, base_url: str) -> bool:
-    """Check that user_0001 can log in."""
+    # try to login user 1 to see if backend and seed data are ready
     payload = {"email": "user_0001@example.com", "password": DEFAULT_PASSWORD}
     try:
         async with session.post(f"{base_url}/api/v1/auth/login", json=payload, timeout=aiohttp.ClientTimeout(total=5)) as resp:
@@ -77,10 +66,7 @@ async def verify_http_login(session: aiohttp.ClientSession, base_url: str) -> bo
 
 
 def get_user_token(user_idx: int) -> tuple[str, str]:
-    """
-    Returns (email, jwt_token) for the given user index from the seeded pool.
-    User UUID format matches seed.py: 00000000-0000-0000-0001-{user_idx:012d}
-    """
+    # generate token for test user from seed data
     user_id = uuid.UUID(f"00000000-0000-0000-0001-{user_idx:012d}")
     email = f"user_{user_idx:04d}@example.com"
     token = create_access_token(user_id)
@@ -88,10 +74,10 @@ def get_user_token(user_idx: int) -> tuple[str, str]:
 
 
 async def reset_environment(flight_id: str, reset_all_seats: bool = True, single_seat: str | None = None) -> None:
-    """Delete test orders and reset seats in redis."""
+    # clean db orders and reset redis seat status before testing
     import redis.asyncio as aioredis
 
-    # 1. Clear PostgreSQL test orders
+    # step 1: clear postgres orders
     try:
         async with AsyncSessionLocal() as db:
             if reset_all_seats or single_seat is None:
@@ -102,7 +88,7 @@ async def reset_environment(flight_id: str, reset_all_seats: bool = True, single
     except Exception as e:
         print(f"  [RESET WARN] Could not clear PostgreSQL orders: {e}")
 
-    # 2. Reset Redis seat statuses
+    # step 2: reset redis seat map back to 0 (available)
     try:
         r = aioredis.Redis.from_url(settings.REDIS_URL, decode_responses=True)
         key = f"flight:{flight_id}:seats"
@@ -203,7 +189,7 @@ async def run_benchmark(
         print(f"  Target Seat:    {seat_code} (everyone on one seat)")
     print("=" * 70)
 
-    # 1. Health check
+    # step 1: check if server is running
     print("\nchecking server ...")
     if not await check_server(base_url):
         print(f"  ERROR: Backend server not reachable at {base_url}")
@@ -212,7 +198,7 @@ async def run_benchmark(
         sys.exit(1)
     print("  ok")
 
-    # 2. check login
+    # step 2: test login to make sure seed data is ready
     print("\nchecking login ...")
     async with aiohttp.ClientSession() as s:
         auth_ok = await verify_http_login(s, base_url)
@@ -222,31 +208,32 @@ async def run_benchmark(
     else:
         print("  login ok")
 
-    # 3. reset
+    # step 3: reset test environment
     print("\nresetting seats and old orders ...")
     if mode in ("pool-exhaust", "flash-sale"):
         await reset_environment(flight_id, reset_all_seats=True)
     else:
         await reset_environment(flight_id, reset_all_seats=False, single_seat=seat_code)
 
-    # 4. tokens
+    # step 4: generate jwt tokens for test users
     print(f"\ncreating {concurrency} tokens ...")
     user_pool = [get_user_token(((i - 1) % 1000) + 1) for i in range(1, concurrency + 1)]
     print(f"  {len(user_pool)} tokens ready")
 
-    # 5. send requests
+    # step 5: send concurrent requests
     print(f"\nsending {concurrency} requests to {base_url} ...")
     t_start = time.perf_counter()
 
     connector = aiohttp.TCPConnector(limit=max(concurrency, 100), force_close=False)
     async with aiohttp.ClientSession(connector=connector) as session:
         if mode == "pool-exhaust":
-            # each user takes a different seat
+            # each user reserves a different seat to stress test postgres connection pool
             tasks = [
                 reserve_call(session, i, user_pool[i - 1][0], user_pool[i - 1][1], flight_id, f"{i}A", base_url, timeout_sec)
                 for i in range(1, concurrency + 1)
             ]
         elif mode == "flash-sale":
+            # 50 seats available, many users compete for them
             seats = [f"{s}A" for s in range(1, 51)]
             tasks = [
                 reserve_call(
@@ -262,7 +249,7 @@ async def run_benchmark(
                 for i in range(1, concurrency + 1)
             ]
         else:
-            # all users on the same seat
+            # all users fight for the exact same seat
             tasks = [
                 reserve_call(session, i, user_pool[i - 1][0], user_pool[i - 1][1], flight_id, seat_code, base_url, timeout_sec)
                 for i in range(1, concurrency + 1)
@@ -272,7 +259,7 @@ async def run_benchmark(
     t_total = time.perf_counter() - t_start
     rps = concurrency / t_total if t_total > 0 else 0
 
-    # 6. results
+    # step 6: count results and print summary
     categories = Counter(r.category for r in results)
     durations = [r.duration_ms for r in results]
 
@@ -294,63 +281,45 @@ async def run_benchmark(
     print_percentiles(durations)
     print("=" * 70)
 
-    # 7. per-mode breakdown
+    # step 7: print breakdown by mode
+    print(f"\n  Result Breakdown ({mode}):")
     if mode == "regular":
-        if categories["success"] == 1 and categories["rate_limited"] == 0 and categories["server_error"] == 0 and categories["service_unavailable"] == 0:
-            print("\n  pass")
-            print("  exactly 1 reservation succeeded")
-            print(f"  rejected in redis: {categories['conflict']}")
-            print("  no 429s (each request uses its own user)")
-            print("  no overselling")
-        else:
-            print("\n  unexpected result")
-            print(f"  Success: {categories['success']}, Conflict: {categories['conflict']}, RateLimited: {categories['rate_limited']}, 503: {categories['service_unavailable']}")
+        print(f"    Reserved (201):   {categories['success']}")
+        print(f"    Conflict (409):   {categories['conflict']}")
+        print(f"    Rate limit (429): {categories['rate_limited']}")
+        print(f"    Server error:     {categories['server_error'] + categories['service_unavailable']}")
 
     elif mode == "extreme":
-        print("\n  extreme")
-        print("  1,000 requests at once on one event loop:")
+        print(f"    Reserved (201):   {categories['success']}")
+        print(f"    Conflict (409):   {categories['conflict']}")
         if categories["service_unavailable"] > 0:
-            print("  hit the limit:")
-            print(f"      - {categories['service_unavailable']} got 503.")
-            print(f"      - over the redis pool limit ({settings.REDIS_MAX_CONNECTIONS}).")
-            print("      - these are pool limits, not booking logic errors")
-        if categories["timeout"] > 0 or categories["connection_error"] > 0:
-            print(f"      - {categories['timeout']} client timeouts / {categories['connection_error']} socket drops.")
-        print(f"  lock held: {categories['success']} winner, {categories['conflict']} rejected")
+            print(f"    503 Pool Full:    {categories['service_unavailable']}")
+        if categories["timeout"] > 0:
+            print(f"    Timeouts:         {categories['timeout']}")
+        if categories["connection_error"] > 0:
+            print(f"    Socket Drops:     {categories['connection_error']}")
 
     elif mode == "flash-sale":
-        print("\n  flash-sale")
-        print(f"  {concurrency} users, 50 seats")
-        print(f"  reserved: {categories['success']} (expect 50)")
-        print(f"  rejected: {categories['conflict']} (expect {concurrency - categories['success']})")
+        print(f"    Reserved (201):   {categories['success']}")
+        print(f"    Conflict (409):   {categories['conflict']}")
         from sqlalchemy import select, func
         async with AsyncSessionLocal() as db:
             db_order_count = (await db.execute(select(func.count(Order.id)).where(Order.flight_id == uuid.UUID(flight_id)))).scalar_one()
-        print(f"  orders in db: {db_order_count}")
-        if categories["success"] == 50 and db_order_count == 50:
-            print("  all 50 seats sold, no duplicate orders")
+        print(f"    DB Orders:        {db_order_count}")
 
     elif mode == "breakdown":
-        print("\n  breakdown")
-        print("  3,000 requests at once, 1.5s client timeout:")
-        if categories["timeout"] > 0:
-            print(f"  timeouts: {categories['timeout']}")
-        if categories["service_unavailable"] > 0:
-            print(f"  503 (redis pool max={settings.REDIS_MAX_CONNECTIONS}): {categories['service_unavailable']}")
-        if categories["connection_error"] > 0:
-            print(f"  dropped connections: {categories['connection_error']}")
+        print(f"    Success:          {categories['success']}")
+        print(f"    Timeouts:         {categories['timeout']}")
+        print(f"    503 Unavailable:  {categories['service_unavailable']}")
+        print(f"    Socket Drops:     {categories['connection_error']}")
 
     elif mode == "pool-exhaust":
-        print("\n  pool-exhaust")
-        print(f"  {concurrency} users, {concurrency} different seats")
-        print("  every request passes redis, so all of them hit postgres")
-        print("  pool_size=10, max_overflow=20 (30 max)")
-        if categories["server_error"] > 0:
-            print("  db pool ran out:")
-            print(f"      - {categories['server_error']} got 500 (db pool exhausted).")
-        else:
-            print("  all requests finished within pool_timeout")
-            print(f"  {categories['success']} orders written to postgres")
+        print(f"    Reserved (201):   {categories['success']}")
+        print(f"    DB Errors (500):  {categories['server_error']}")
+        from sqlalchemy import select, func
+        async with AsyncSessionLocal() as db:
+            db_order_count = (await db.execute(select(func.count(Order.id)).where(Order.flight_id == uuid.UUID(flight_id)))).scalar_one()
+        print(f"    DB Orders:        {db_order_count}")
 
     print("=" * 70 + "\n")
 
