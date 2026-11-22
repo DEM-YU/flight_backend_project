@@ -23,6 +23,7 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # auto create tables and indexes on startup
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
         await conn.execute(
@@ -32,7 +33,14 @@ async def lifespan(app: FastAPI):
                 "WHERE status IN ('Pending', 'Confirmed');"
             )
         )
+        await conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_flight_search "
+                "ON flights (departure, arrival, departure_time);"
+            )
+        )
 
+    # start background worker for order timeout cancellation
     worker_redis = aioredis.Redis(connection_pool=redis_pool)
     worker_task = asyncio.create_task(run_timeout_worker(worker_redis))
 

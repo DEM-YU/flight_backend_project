@@ -31,15 +31,18 @@ async def ensure_tables():
                 "WHERE status IN ('Pending', 'Confirmed');"
             )
         )
+        await conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_flight_search "
+                "ON flights (departure, arrival, departure_time);"
+            )
+        )
 
 
 @pytest_asyncio.fixture
 async def db_session() -> AsyncGenerator[AsyncSession, None]:
-    """Provide a real PostgreSQL AsyncSession wrapped in an outer transaction.
-    
-    Any commits inside the test commit to a savepoint. When the fixture exits,
-    the outer transaction is rolled back, leaving PostgreSQL with zero residual data.
-    """
+    # wrap test in outer transaction with savepoint
+    # whatever is committed inside the test gets rolled back here, so db stays clean
     async with test_engine.connect() as conn:
         trans = await conn.begin()
         async with AsyncSession(
@@ -53,7 +56,7 @@ async def db_session() -> AsyncGenerator[AsyncSession, None]:
 
 @pytest_asyncio.fixture
 async def redis_client() -> AsyncGenerator[aioredis.Redis, None]:
-    """Provide a real Redis client connected to DB 15 for test isolation."""
+    # use redis db 15 so we don't mess up normal cache data
     test_url = f"{settings.REDIS_URL.rstrip('/')}/15"
     client = aioredis.Redis.from_url(test_url, decode_responses=True)
     await client.flushdb()
@@ -66,7 +69,7 @@ async def redis_client() -> AsyncGenerator[aioredis.Redis, None]:
 
 @pytest_asyncio.fixture
 async def async_client(db_session: AsyncSession, redis_client: aioredis.Redis) -> AsyncGenerator[AsyncClient, None]:
-    """Provide an HTTP async test client with real DB and Redis dependencies wired."""
+    # test client with injected db and redis
     app.dependency_overrides[get_db] = lambda: db_session
     app.dependency_overrides[get_redis] = lambda: redis_client
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:

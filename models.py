@@ -42,7 +42,7 @@ class User(Base):
 class Flight(Base):
     __tablename__ = "flights"
     __table_args__ = (
-        Index("ix_flight_departure_arrival", "departure", "arrival"),
+        Index("ix_flight_search", "departure", "arrival", "departure_time"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -75,7 +75,7 @@ class Order(Base):
     __tablename__ = "orders"
     __table_args__ = (
         Index("ix_order_status_created", "status", "created_at"),
-        # Prevent double-booking for active orders
+        # prevent duplicate active orders on the same seat at db level
         Index(
             "uq_flight_seat_active_order",
             "flight_id",
