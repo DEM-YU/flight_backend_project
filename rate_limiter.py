@@ -8,6 +8,8 @@ from fastapi import Depends, HTTPException, Request, status
 
 from database import get_redis, settings
 
+# sliding window rate limiter using redis zset
+# clean expired requests outside current window, check count, then add new request
 SLIDING_WINDOW_SCRIPT = """
 local key = KEYS[1]
 local now = tonumber(ARGV[1])
@@ -40,6 +42,7 @@ class RateLimiter:
         self.key_prefix = key_prefix
 
     def _extract_identifier(self, request: Request) -> str:
+        # if request has valid access token, rate limit by user id; otherwise fallback to ip
         auth_header = request.headers.get("Authorization")
         if auth_header and auth_header.startswith("Bearer "):
             token = auth_header.split(" ", 1)[1]
@@ -52,11 +55,7 @@ class RateLimiter:
             except jwt.PyJWTError:
                 pass
 
-        forwarded = request.headers.get("x-forwarded-for")
-        if forwarded:
-            client_host = forwarded.split(",")[0].strip()
-        else:
-            client_host = request.client.host if request.client else "unknown"
+        client_host = request.client.host if request.client else "unknown"
         return f"ip:{client_host}"
 
     async def __call__(
