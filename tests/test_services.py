@@ -140,9 +140,10 @@ class TestFlightSeatMap:
         assert [s.seat_code for s in seat_map.seats] == ["1A", "1B"]
         assert all(s.is_available for s in seat_map.seats)
 
-        # seat map is in redis now
         cached_seats = await redis_client.hgetall(seat_key)
         assert cached_seats == {"1A": "0", "1B": "0"}
+        ttl = await redis_client.ttl(seat_key)
+        assert 0 < ttl <= settings.SEAT_MAP_CACHE_TTL
 
     async def test_get_seat_map_reflects_locked_seats(self, db_session, redis_client):
         """A seat locked in redis shows as unavailable."""

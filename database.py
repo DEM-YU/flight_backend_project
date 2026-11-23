@@ -28,6 +28,8 @@ class Settings(BaseSettings):
 
     FORWARDED_ALLOW_IPS: str = "127.0.0.1"
 
+    SEAT_MAP_CACHE_TTL: int = 7200
+
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     @property
@@ -40,6 +42,7 @@ class Settings(BaseSettings):
 settings = Settings()
 
 
+# postgres async connection pool
 engine = create_async_engine(
     settings.pg_dsn,
     pool_size=10,
@@ -54,7 +57,7 @@ AsyncSessionLocal = async_sessionmaker(
     expire_on_commit=False,
 )
 
-
+# redis connection pool
 redis_pool = aioredis.ConnectionPool.from_url(
     settings.REDIS_URL,
     max_connections=settings.REDIS_MAX_CONNECTIONS,
@@ -62,12 +65,13 @@ redis_pool = aioredis.ConnectionPool.from_url(
 )
 
 
-
+# dependency for fastapi route to get db session
 async def get_db() -> AsyncGenerator[AsyncSession, None]:
     async with AsyncSessionLocal() as session:
         yield session
 
 
+# dependency for fastapi route to get redis client
 async def get_redis() -> AsyncGenerator[aioredis.Redis, None]:
     client = aioredis.Redis(connection_pool=redis_pool)
     try:

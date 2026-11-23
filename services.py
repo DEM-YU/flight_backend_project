@@ -11,7 +11,7 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from database import AsyncSessionLocal
+from database import AsyncSessionLocal, settings
 from models import (
     Flight,
     FlightResponse,
@@ -27,8 +27,9 @@ logger = logging.getLogger(__name__)
 
 _CACHE_TTL_BASE = 1800
 _CACHE_TTL_JITTER = 300
-# Negative cache TTL
+# cache empty result for 60s so db won't get spammed if flight not found
 _CACHE_EMPTY_TTL = 60
+_SEAT_MAP_CACHE_TTL = settings.SEAT_MAP_CACHE_TTL
 
 _ORDER_TIMEOUT_SECONDS = 60
 _ORDER_TIMEOUT_RETRY_DELAY = 5
@@ -37,6 +38,7 @@ _SEAT_RELEASE_MAX_RETRIES = 3
 
 ORDER_TIMEOUT_QUEUE_KEY = "order:timeout:zset"
 
+# pop expired tasks from zset and remove them at the same time
 ZPOPMIN_BY_SCORE_SCRIPT = """
 local items = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, ARGV[2])
 if #items > 0 then
@@ -45,14 +47,20 @@ end
 return items
 """
 
+# load seat map into redis using hsetnx so we don't overwrite new locks
 HYDRATE_SEAT_MAP_SCRIPT = """
 local key = KEYS[1]
-for i = 1, #ARGV, 2 do
+local ttl = tonumber(ARGV[1])
+for i = 2, #ARGV, 2 do
     redis.call('HSETNX', key, ARGV[i], ARGV[i + 1])
+end
+if ttl and ttl > 0 then
+    redis.call('EXPIRE', key, ttl)
 end
 return 1
 """
 
+# only update seat if key exists, don't create half-empty hash
 HSET_IF_KEY_EXISTS_SCRIPT = """
 if redis.call('EXISTS', KEYS[1]) == 1 then
     redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
@@ -119,7 +127,7 @@ class InvalidOrderStatusException(BookingDomainException):
         super().__init__(detail)
 
 
-# Returns: -1 (uninitialized), 1 (locked), 0 (unavailable)
+# check seat in redis: -1 means not initialized, 1 means locked successfully, 0 means already taken
 RESERVE_SEAT_SCRIPT = """
 local status = redis.call('HGET', KEYS[1], ARGV[1])
 if status == false then
@@ -179,7 +187,7 @@ async def search_flights(
     flights = (await db.execute(stmt)).scalars().all()
     flight_responses = [FlightResponse.model_validate(f) for f in flights]
 
-    # Base TTL + jitter
+    # add random jitter to base ttl to avoid cache avalanche
     cache_payload = json.dumps([f.model_dump(mode="json") for f in flight_responses])
     ttl = (
         _CACHE_EMPTY_TTL if not flight_responses
@@ -205,7 +213,7 @@ async def get_flight_seat_map(
     seat_map = await redis.hgetall(seat_key)
 
     if not seat_map:
-        # Query DB on cache miss
+        # redis cache miss, query db
         flight = (
             await db.execute(select(Flight).where(Flight.id == flight_id))
         ).scalar_one_or_none()
@@ -219,7 +227,7 @@ async def get_flight_seat_map(
         ).scalars().all()
 
         if seats:
-            # Sync active orders so unconfirmed reservations display as locked
+            # mark seats with active orders as locked so user won't see them as free
             active_orders_stmt = select(Order.seat_code).where(
                 Order.flight_id == flight_id,
                 Order.status.in_([OrderStatus.PENDING, OrderStatus.CONFIRMED]),
@@ -233,8 +241,8 @@ async def get_flight_seat_map(
                 is_locked = (s.status == 1 or s.seat_code in active_seats)
                 args.extend([s.seat_code, str(SeatState.LOCKED if is_locked else SeatState.AVAILABLE)])
 
-            # HSETNX prevents overwriting concurrent locks
-            await redis.eval(HYDRATE_SEAT_MAP_SCRIPT, 1, seat_key, *args)
+            # write all seats back to redis with ttl
+            await redis.eval(HYDRATE_SEAT_MAP_SCRIPT, 1, seat_key, _SEAT_MAP_CACHE_TTL, *args)
             seat_map = await redis.hgetall(seat_key)
         else:
             seat_map = {}
@@ -291,7 +299,7 @@ async def reserve_seat(
 
     lock_status = await redis.eval(RESERVE_SEAT_SCRIPT, 1, seat_key, seat_code)
     if lock_status == -1:
-        # Hydrate from DB on miss and retry lock once
+        # if redis seat map is not initialized, load from db and try to lock again
         try:
             await get_flight_seat_map(db, redis, flight_id)
             lock_status = await redis.eval(RESERVE_SEAT_SCRIPT, 1, seat_key, seat_code)
@@ -307,7 +315,7 @@ async def reserve_seat(
             f"Seat {seat_code} on flight {flight_id} is unavailable."
         )
 
-    # 1. Persist pending order
+    # step 1: create pending order in db
     try:
         order = Order(
             id=uuid.uuid4(),
@@ -327,13 +335,13 @@ async def reserve_seat(
                 "Duplicate active order for seat %s on flight %s: %s",
                 seat_code, flight_id, exc,
             )
-            # Active order exists in DB; sync Redis to locked if key exists
+            # order already in db, sync redis seat to locked
             await _hset_seat_if_exists(redis, flight_id, seat_code, SeatState.LOCKED)
             raise SeatUnavailableException(
                 f"Seat {seat_code} on flight {flight_id} is unavailable."
             ) from exc
         else:
-            # Rollback Redis lock on other integrity error if key exists
+            # db error, rollback redis seat lock to available
             logger.error(
                 "Integrity error for seat %s on flight %s, releasing lock: %s",
                 seat_code, flight_id, exc,
@@ -394,7 +402,7 @@ async def cancel_expired_order(
     db: AsyncSession | None = None,
 ) -> bool:
     if db is not None:
-        # Cancel only if order is still PENDING
+        # only cancel order if it is still pending
         stmt = (
             update(Order)
             .where(Order.id == UUID(order_id), Order.status == OrderStatus.PENDING)
@@ -414,7 +422,7 @@ async def cancel_expired_order(
         return await release_seat_with_retry(redis, flight_id, seat_code, order_id)
 
     async with AsyncSessionLocal() as session:
-        # Cancel only if order is still PENDING
+        # only cancel order if it is still pending
         stmt = (
             update(Order)
             .where(Order.id == UUID(order_id), Order.status == OrderStatus.PENDING)
@@ -494,7 +502,7 @@ async def process_expired_orders(
             await cancel_expired_order(
                 redis, task["order_id"], task["flight_id"], task["seat_code"], db=db
             )
-            # Clear retry counter on success
+            # order cancelled, clear retry count
             retry_key = f"order:timeout:retry:{task['order_id']}"
             await redis.delete(retry_key)
             processed += 1
@@ -565,7 +573,7 @@ async def pay_order(
     if order.user_id != user_id:
         raise OrderForbiddenException("You do not have permission to pay for this order.")
 
-    # Update status only if still PENDING
+    # only update to confirmed if order is still pending
     stmt = (
         update(Order)
         .where(Order.id == order_id, Order.status == OrderStatus.PENDING)
@@ -589,7 +597,7 @@ async def pay_order(
     await db.refresh(order)
     logger.info("Order %s paid by user %s", order_id, user_id)
 
-    # Purge task from timeout queue
+    # remove order from redis delay queue and make sure seat is locked
     if redis is not None:
         order_task = json.dumps({
             "order_id": str(order.id),
@@ -623,6 +631,7 @@ async def cancel_order_by_user(
     if order.user_id != user_id:
         raise OrderForbiddenException("You do not have permission to cancel this order.")
 
+    # only cancel if order is still pending
     stmt = (
         update(Order)
         .where(Order.id == order_id, Order.status == OrderStatus.PENDING)
