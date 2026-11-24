@@ -127,6 +127,13 @@ class InvalidOrderStatusException(BookingDomainException):
         super().__init__(detail)
 
 
+class UserNotFoundException(BookingDomainException):
+    status_code = 401
+
+    def __init__(self, detail: str = "Invalid user credentials or account does not exist."):
+        super().__init__(detail)
+
+
 # check seat in redis: -1 means not initialized, 1 means locked successfully, 0 means already taken
 RESERVE_SEAT_SCRIPT = """
 local status = redis.call('HGET', KEYS[1], ARGV[1])
@@ -339,6 +346,16 @@ async def reserve_seat(
             await _hset_seat_if_exists(redis, flight_id, seat_code, SeatState.LOCKED)
             raise SeatUnavailableException(
                 f"Seat {seat_code} on flight {flight_id} is unavailable."
+            ) from exc
+        elif "orders_user_id_fkey" in err_msg or "foreign key" in err_msg or "foreignkeyviolation" in err_msg:
+            logger.warning(
+                "Seat %s on flight %s: user %s not found: %s",
+                seat_code, flight_id, user_id, exc,
+            )
+            # user not found, rollback redis lock
+            await _hset_seat_if_exists(redis, flight_id, seat_code, SeatState.AVAILABLE)
+            raise UserNotFoundException(
+                "Invalid user credentials or account does not exist."
             ) from exc
         else:
             # db error, rollback redis seat lock to available

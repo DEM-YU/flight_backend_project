@@ -20,6 +20,7 @@ from services import (
     OrderNotFoundException,
     SeatNotFoundException,
     SeatUnavailableException,
+    UserNotFoundException,
     cancel_expired_order,
     cancel_order_by_user,
     get_flight_seat_map,
@@ -326,11 +327,37 @@ class TestReserveSeat:
         # unknown user_id hits the fk
         fake_user_id = uuid.uuid4()
 
-        with pytest.raises(Exception):
+        with pytest.raises(UserNotFoundException):
             await reserve_seat(db_session, redis_client, fake_user_id, flight.id, "3C")
 
         # lock goes back to 0
         status_after_rollback = await redis_client.hget(seat_key, "3C")
+        assert status_after_rollback == SeatState.AVAILABLE
+
+    async def test_reserve_seat_non_existent_user_token_returns_401(
+        self, async_client, db_session, redis_client
+    ):
+        flight = await _create_test_flight(db_session)
+        await _create_test_seat(db_session, flight.id, "4A")
+        seat_key = f"flight:{flight.id}:seats"
+        await redis_client.hset(seat_key, "4A", SeatState.AVAILABLE)
+
+        fake_user_id = uuid.uuid4()
+        token = jwt.encode(
+            {"sub": str(fake_user_id), "type": "access"},
+            settings.JWT_SECRET_KEY,
+            algorithm=settings.JWT_ALGORITHM,
+        )
+
+        resp = await async_client.post(
+            "/api/v1/orders/reserve",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"flight_id": str(flight.id), "seat_code": "4A"},
+        )
+        assert resp.status_code == 401
+        assert "Invalid user credentials or account does not exist." in resp.json()["detail"]
+
+        status_after_rollback = await redis_client.hget(seat_key, "4A")
         assert status_after_rollback == SeatState.AVAILABLE
 
     async def test_concurrent_seat_reservation_collision(
