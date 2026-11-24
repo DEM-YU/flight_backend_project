@@ -18,46 +18,65 @@ This project models the seat reservation and locking step of flight booking, whe
 | **Redis 7** & **redis-py** | Seat locks (Lua), caching, delay queue |
 | **PyJWT** & **Bcrypt** | Token authentication and password hashing |
 | **pytest** & **pytest-asyncio** | Tests against real PostgreSQL and Redis |
-| **Docker Compose** | Local container setup for PostgreSQL and Redis |
+| **Docker & Docker Compose** | Multi-stage image (python:3.12-slim) and local stack |
 
 ## Quick Start
 
 ### Prerequisites
 * Docker and Docker Compose
-* Python 3.12+
+* Python 3.12+ (for local host development)
 
-### 1. Start Postgres and Redis
+### Option A: Docker Compose
+
+Starts PostgreSQL, Redis and the app (the app waits for both healthchecks):
+
 ```bash
+# 1. .env (JWT_SECRET_KEY is required)
+cp .env.example .env
+
+# 2. start everything
 docker compose up -d
+
+# 3. seed a flight, seats and test users
+docker compose exec app python seed.py
 ```
 
-### 2. Set up .env
-Create `.env` from the template (`JWT_SECRET_KEY` is required):
+* API docs: `http://localhost:8000/docs`
+* Health check: `http://localhost:8000/health`
+
+### Option B: Run locally
+
+App on your machine, only Postgres and Redis in Docker:
+
+#### 1. Start Postgres and Redis
+```bash
+docker compose up -d postgres redis
+```
+
+#### 2. Set up .env
 ```bash
 cp .env.example .env
 ```
 
-### 3. Install
+#### 3. Install
 ```bash
 python3 -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt
 ```
 
-### 4. Seed data
+#### 4. Seed data
 Populate the database with a flight, 100 seats, and 1,000 user accounts:
 ```bash
 python seed.py
 ```
 
-### 5. Run the server
+#### 5. Run the server
 ```bash
-uvicorn main:app --port 8000
-# add --reload for local dev
+uvicorn main:app --port 8000 --reload
 ```
-* API docs: `http://localhost:8000/docs`
 
-### 6. Run tests
+#### 6. Run tests
 ```bash
 pytest -v
 ```
@@ -143,7 +162,7 @@ graph TD
 Flight search results are cached in Redis as JSON for 30 minutes plus up to 5 minutes of random jitter, so cached flights don't all expire together. Empty results are cached for 60s so new flights still show up within a minute. Seat maps are Redis hashes, loaded from PostgreSQL when missing. The load marks seats with `Pending` or `Confirmed` orders as locked, and uses an `HSETNX` Lua script so it can't overwrite a lock written while it was running. There's no mutex, so an uncached flight under a spike sends many queries to PostgreSQL until the key exists.
 
 ### 5. Authentication and Rate Limiting
-Access tokens last 15 minutes; refresh tokens are kept in Redis for 7 days and logout deletes them, so a logged-out refresh token can't be used even before it expires. `/orders/reserve` has a sliding-window rate limiter on a Redis sorted set. It counts by user ID from the JWT, or by `X-Forwarded-For` / `request.client.host` for anonymous calls.
+Access tokens last 15 minutes; refresh tokens are kept in Redis for 7 days and logout deletes them, so a logged-out refresh token can't be used even before it expires. `/orders/reserve` has a sliding-window rate limiter on a Redis sorted set. It counts by user ID from the JWT, or by client IP (via `ProxyHeadersMiddleware` behind trusted proxies) for anonymous calls.
 
 ## Testing
 

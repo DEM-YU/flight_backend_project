@@ -1,0 +1,28 @@
+# git
+.git
+.github
+.gitignore
+
+# secrets
+.env
+.env.*
+!.env.example
+
+# python
+__pycache__/
+*.py[cod]
+*$py.class
+venv/
+.venv/
+env/
+
+# tests
+tests/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# dev scripts
+stress_test.py
+*.log
+.DS_Store
