@@ -273,8 +273,8 @@ async def run_benchmark(
     print(f"  HTTP 201 (Reserved):         {categories['success']:4d}")
     print(f"  HTTP 409 (Conflict):         {categories['conflict']:4d}")
     print(f"  HTTP 429 (Rate Limit):       {categories['rate_limited']:4d}")
-    print(f"  HTTP 503 (Pool Exhausted):   {categories['service_unavailable']:4d}")
-    print(f"  HTTP 500 (DB Error):         {categories['server_error']:4d}")
+    print(f"  HTTP 503 (Unavailable):      {categories['service_unavailable']:4d}")
+    print(f"  HTTP 500 (Server Error):     {categories['server_error']:4d}")
     print(f"  Timeout (> {timeout_sec}s):            {categories['timeout']:4d}")
     print(f"  Connection Errors:           {categories['connection_error']:4d}")
     print("-" * 70)
@@ -293,7 +293,7 @@ async def run_benchmark(
         print(f"    Reserved (201):   {categories['success']}")
         print(f"    Conflict (409):   {categories['conflict']}")
         if categories["service_unavailable"] > 0:
-            print(f"    503 Pool Full:    {categories['service_unavailable']}")
+            print(f"    503 Unavailable:  {categories['service_unavailable']}")
         if categories["timeout"] > 0:
             print(f"    Timeouts:         {categories['timeout']}")
         if categories["connection_error"] > 0:
@@ -315,7 +315,7 @@ async def run_benchmark(
 
     elif mode == "pool-exhaust":
         print(f"    Reserved (201):   {categories['success']}")
-        print(f"    DB Errors (500):  {categories['server_error']}")
+        print(f"    Error (500):      {categories['server_error']}")
         from sqlalchemy import select, func
         async with AsyncSessionLocal() as db:
             db_order_count = (await db.execute(select(func.count(Order.id)).where(Order.flight_id == uuid.UUID(flight_id)))).scalar_one()
