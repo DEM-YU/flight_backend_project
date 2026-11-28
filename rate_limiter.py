@@ -36,15 +36,22 @@ end
 
 
 class RateLimiter:
-    def __init__(self, times: int = 5, seconds: int = 10, key_prefix: str = "rate_limit"):
+    def __init__(
+        self,
+        times: int = 5,
+        seconds: int = 10,
+        key_prefix: str = "rate_limit",
+        key_by: str = "user",
+    ):
         self.times = times
         self.seconds = seconds
         self.key_prefix = key_prefix
+        # "user": by jwt user id when present, else ip. "ip": always ip, for anonymous endpoints
+        self.key_by = key_by
 
     def _extract_identifier(self, request: Request) -> str:
-        # if request has valid access token, rate limit by user id; otherwise fallback to ip
         auth_header = request.headers.get("Authorization")
-        if auth_header and auth_header.startswith("Bearer "):
+        if self.key_by == "user" and auth_header and auth_header.startswith("Bearer "):
             token = auth_header.split(" ", 1)[1]
             try:
                 claims = jwt.decode(
@@ -64,9 +71,10 @@ class RateLimiter:
         redis: Annotated[aioredis.Redis, Depends(get_redis)],
     ) -> None:
         identifier = self._extract_identifier(request)
-        path = request.url.path
-        redis_key = f"{self.key_prefix}:{path}:{identifier}"
+        await self.hit(redis, f"{request.url.path}:{identifier}")
 
+    async def hit(self, redis: aioredis.Redis, identifier: str) -> None:
+        redis_key = f"{self.key_prefix}:{identifier}"
         now = time.time()
         member = f"{now}:{uuid.uuid4()}"
 

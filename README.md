@@ -198,8 +198,9 @@ graph TD
 - Access tokens last 15 minutes. Refresh tokens are stored in Redis for 7 days; logout deletes them.
 - Sliding-window rate limiter on a Redis sorted set:
   - `/orders/reserve`: 10 requests per 10s
-  - `/auth/register` and `/auth/login`: 5 requests per 60s
-- Clients are identified by user ID from the JWT when present, otherwise by client IP (`ProxyHeadersMiddleware` only trusts `X-Forwarded-For` from configured proxies).
+  - `/auth/register` and `/auth/login`: 5 requests per 60s per IP
+  - `/auth/login`: also 10 attempts per 15 min per email
+- `/orders/reserve` counts by user ID from the JWT; the auth endpoints always count by client IP and ignore any token (`ProxyHeadersMiddleware` only trusts `X-Forwarded-For` from configured proxies).
 
 ## Testing
 

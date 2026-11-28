@@ -30,6 +30,14 @@ router = APIRouter(prefix="/api/v1/auth", tags=["Auth"])
 auth_limiter = RateLimiter(
     times=settings.RATE_LIMIT_AUTH_TIMES,
     seconds=settings.RATE_LIMIT_AUTH_SECONDS,
+    key_by="ip",
+)
+
+# per target account, so rotating ips doesn't help brute force one email
+login_email_limiter = RateLimiter(
+    times=settings.RATE_LIMIT_LOGIN_EMAIL_TIMES,
+    seconds=settings.RATE_LIMIT_LOGIN_EMAIL_SECONDS,
+    key_prefix="rate_limit:login:email",
 )
 
 
@@ -73,7 +81,10 @@ async def login(
     db: Annotated[AsyncSession, Depends(get_db)],
     redis: Annotated[aioredis.Redis, Depends(get_redis)],
 ):
-    stmt = select(User).where(User.email == req.email.strip().lower())
+    email = req.email.strip().lower()
+    await login_email_limiter.hit(redis, email)
+
+    stmt = select(User).where(User.email == email)
     user = (await db.execute(stmt)).scalar_one_or_none()
 
     if not user or not await asyncio.to_thread(

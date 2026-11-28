@@ -27,6 +27,9 @@ class Settings(BaseSettings):
     RATE_LIMIT_AUTH_TIMES: int = 5
     RATE_LIMIT_AUTH_SECONDS: int = 60
 
+    RATE_LIMIT_LOGIN_EMAIL_TIMES: int = 10
+    RATE_LIMIT_LOGIN_EMAIL_SECONDS: int = 900
+
     FORWARDED_ALLOW_IPS: str = "127.0.0.1"
 
     SEAT_MAP_CACHE_TTL: int = 7200
