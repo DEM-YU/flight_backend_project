@@ -2,6 +2,7 @@ import uuid
 import jwt
 import pytest
 from fastapi import HTTPException, status
+from pydantic import ValidationError
 from sqlalchemy import select
 
 from auth import (
@@ -11,8 +12,19 @@ from auth import (
     hash_password,
     verify_password,
 )
-from database import settings
+from database import Settings, settings
 from models import User
+
+
+def test_settings_rejects_missing_jwt_secret(monkeypatch):
+    monkeypatch.delenv("JWT_SECRET_KEY", raising=False)
+    with pytest.raises(ValidationError, match="JWT_SECRET_KEY"):
+        Settings(_env_file=None)
+
+
+def test_settings_rejects_short_jwt_secret():
+    with pytest.raises(ValidationError, match="JWT_SECRET_KEY"):
+        Settings(_env_file=None, JWT_SECRET_KEY="change-me")
 
 
 def test_password_hashing():

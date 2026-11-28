@@ -31,8 +31,10 @@ This project models the seat reservation and locking step of flight booking, whe
 Starts PostgreSQL, Redis and the app (the app waits for both healthchecks):
 
 ```bash
-# 1. .env (JWT_SECRET_KEY is required)
+# 1. .env; JWT_SECRET_KEY has no default
+#    (compose refuses to start without it, the app rejects keys shorter than 32 chars)
 cp .env.example .env
+echo "JWT_SECRET_KEY=$(openssl rand -hex 32)" >> .env
 
 # 2. start everything
 docker compose up -d
@@ -56,6 +58,7 @@ docker compose up -d postgres redis
 #### 2. Set up .env
 ```bash
 cp .env.example .env
+echo "JWT_SECRET_KEY=$(openssl rand -hex 32)" >> .env
 ```
 
 #### 3. Install
