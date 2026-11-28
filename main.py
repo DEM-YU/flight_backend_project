@@ -9,6 +9,7 @@ from fastapi.responses import JSONResponse
 from redis.exceptions import RedisError
 from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.ext.asyncio import AsyncSession
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
@@ -71,8 +72,11 @@ app.add_middleware(
 )
 
 
+# asyncpg raises a bare OSError when PG is unreachable; pool exhaustion raises TimeoutError
 @app.exception_handler(OperationalError)
-async def db_exception_handler(request: Request, exc: OperationalError) -> JSONResponse:
+@app.exception_handler(OSError)
+@app.exception_handler(PoolTimeoutError)
+async def db_exception_handler(request: Request, exc: Exception) -> JSONResponse:
     logger.error("Database operational error on %s: %s", request.url.path, exc, exc_info=True)
     return JSONResponse(
         status_code=503,

@@ -1,3 +1,4 @@
+import asyncio
 from typing import Annotated
 import uuid
 import redis.asyncio as aioredis
@@ -47,7 +48,8 @@ async def register(req: RegisterRequest, db: Annotated[AsyncSession, Depends(get
             detail="Email already registered."
         )
 
-    hashed = hash_password(req.password)
+    # bcrypt is CPU-bound; keep it off the event loop
+    hashed = await asyncio.to_thread(hash_password, req.password)
     user = User(email=email, hashed_password=hashed)
     db.add(user)
     try:
@@ -74,7 +76,9 @@ async def login(
     stmt = select(User).where(User.email == req.email.strip().lower())
     user = (await db.execute(stmt)).scalar_one_or_none()
 
-    if not user or not verify_password(req.password, user.hashed_password):
+    if not user or not await asyncio.to_thread(
+        verify_password, req.password, user.hashed_password
+    ):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid email or password."

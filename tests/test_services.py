@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, patch
 import jwt
 import pytest
 from sqlalchemy import select, text
+from sqlalchemy.exc import TimeoutError as SATimeoutError
 
 from auth import hash_password
 from database import settings
@@ -1184,6 +1185,19 @@ class TestGlobalExceptionHandler:
             resp = await async_client.get(f"/api/v1/flights/{fake_id}/seats")
             assert resp.status_code == 503
             assert "Service temporarily unavailable" in resp.json()["detail"]
+
+    @pytest.mark.parametrize(
+        "exc",
+        [
+            ConnectionRefusedError("connect call failed"),
+            SATimeoutError("QueuePool limit reached"),
+        ],
+    )
+    async def test_db_unreachable_returns_503(self, async_client, exc):
+        with patch("api.get_flight_seat_map", side_effect=exc):
+            resp = await async_client.get(f"/api/v1/flights/{uuid.uuid4()}/seats")
+            assert resp.status_code == 503
+            assert "Database temporarily unavailable" in resp.json()["detail"]
 
 
 class TestSettingsSecurity:

@@ -1,4 +1,8 @@
+import asyncio
+import time
 import uuid
+from unittest.mock import patch
+
 import jwt
 import pytest
 from fastapi import HTTPException, status
@@ -85,6 +89,40 @@ async def test_get_current_user_id_malformed_uuid():
 
 @pytest.mark.asyncio
 class TestAuthAPI:
+    async def test_login_does_not_block_event_loop(self, async_client, db_session):
+        email = f"loop_{uuid.uuid4().hex[:6]}@example.com"
+        db_session.add(User(email=email, hashed_password=hash_password("password123")))
+        await db_session.commit()
+
+        # stand-in for a slow bcrypt check
+        def slow_verify(plain, hashed):
+            time.sleep(0.5)
+            return True
+
+        max_gap = 0.0
+        done = asyncio.Event()
+
+        async def ticker():
+            nonlocal max_gap
+            last = time.perf_counter()
+            while not done.is_set():
+                await asyncio.sleep(0.01)
+                now = time.perf_counter()
+                max_gap = max(max_gap, now - last)
+                last = now
+
+        tick = asyncio.create_task(ticker())
+        with patch("auth_api.verify_password", side_effect=slow_verify):
+            resp = await async_client.post(
+                "/api/v1/auth/login",
+                json={"email": email, "password": "password123"},
+            )
+        done.set()
+        await tick
+
+        assert resp.status_code == 200
+        assert max_gap < 0.25
+
     async def test_register_success(self, async_client, db_session):
         email = f"new_{uuid.uuid4().hex[:6]}@example.com"
         resp = await async_client.post(
