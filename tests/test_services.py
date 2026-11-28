@@ -246,8 +246,9 @@ class TestFlightSeatMap:
 
     async def test_get_seat_map_non_existent_flight_raises_404(self, db_session, redis_client):
         fake_id = uuid.uuid4()
-        with pytest.raises(FlightNotFoundException):
+        with pytest.raises(FlightNotFoundException) as exc:
             await get_flight_seat_map(db_session, redis_client, fake_id)
+        assert exc.value.detail == f"Flight {fake_id} not found."
 
     async def test_reserve_seat_auto_hydrates_when_redis_empty(self, db_session, redis_client):
         """reserve_seat still works when the redis hash is missing."""
@@ -709,8 +710,10 @@ class TestPayOrder:
 
     async def test_pay_order_not_found_raises(self, db_session):
         user = await _create_test_user(db_session)
-        with pytest.raises(OrderNotFoundException):
-            await pay_order(db_session, uuid.uuid4(), user.id)
+        missing_id = uuid.uuid4()
+        with pytest.raises(OrderNotFoundException) as exc:
+            await pay_order(db_session, missing_id, user.id)
+        assert exc.value.detail == f"Order {missing_id} not found."
 
     async def test_pay_order_forbidden_for_other_user(self, db_session):
         owner = await _create_test_user(db_session)

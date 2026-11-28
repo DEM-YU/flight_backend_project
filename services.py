@@ -229,7 +229,7 @@ async def get_flight_seat_map(
             await db.execute(select(Flight).where(Flight.id == flight_id))
         ).scalar_one_or_none()
         if flight is None:
-            raise FlightNotFoundException(f"Flight {flight_id} not found.")
+            raise FlightNotFoundException(flight_id)
 
         seats = (
             await db.execute(
@@ -655,7 +655,7 @@ async def pay_order(
     ).scalar_one_or_none()
 
     if order is None:
-        raise OrderNotFoundException(f"Order {order_id} not found.")
+        raise OrderNotFoundException(order_id)
 
     if order.user_id != user_id:
         raise OrderForbiddenException("You do not have permission to pay for this order.")
