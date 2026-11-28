@@ -1,7 +1,7 @@
 import asyncio
 import json
 import uuid
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from unittest.mock import AsyncMock, patch
 
 import jwt
@@ -12,6 +12,7 @@ from auth import hash_password
 from database import settings
 from models import Flight, Order, OrderStatus, Seat, SeatState, User
 from services import (
+    ORDER_TIMEOUT_DEAD_KEY,
     ORDER_TIMEOUT_QUEUE_KEY,
     AsyncSessionLocal,
     FlightNotFoundException,
@@ -26,8 +27,10 @@ from services import (
     get_flight_seat_map,
     pay_order,
     process_expired_orders,
+    reconcile_stale_orders,
     release_seat_with_retry,
     reserve_seat,
+    run_timeout_worker,
     schedule_order_timeout,
     search_flights,
 )
@@ -561,8 +564,8 @@ class TestRedisZSetTimeoutQueue:
         await redis_client.zrem(ORDER_TIMEOUT_QUEUE_KEY, raw_task)
         await redis_client.delete(f"order:timeout:retry:{order_id}")
 
-    async def test_process_expired_orders_drops_after_max_retries(self, redis_client):
-        """After max retries the task is dropped so it doesn't retry forever."""
+    async def test_process_expired_orders_dead_letters_after_max_retries(self, redis_client):
+        """After max retries the task moves to the dead-letter set instead of being dropped."""
         order_id = str(uuid.uuid4())
         flight_id = str(uuid.uuid4())
         seat_code = "9C"
@@ -587,7 +590,76 @@ class TestRedisZSetTimeoutQueue:
         new_score = await redis_client.zscore(ORDER_TIMEOUT_QUEUE_KEY, raw_task)
         assert new_score is None
 
-        await redis_client.delete(f"order:timeout:retry:{order_id}")
+        # but it must not be lost either
+        assert await redis_client.zscore(ORDER_TIMEOUT_DEAD_KEY, raw_task) is not None
+
+    async def test_cancelled_worker_requeues_unprocessed_tasks(self, redis_client):
+        """Shutdown during a batch: the in-flight task and the rest of the batch
+        go back into the queue before CancelledError propagates."""
+        tasks = []
+        for code in ("1A", "1B", "1C"):
+            order_id, flight_id = str(uuid.uuid4()), str(uuid.uuid4())
+            await schedule_order_timeout(redis_client, order_id, flight_id, code, delay=-1)
+            tasks.append(json.dumps({"order_id": order_id, "flight_id": flight_id, "seat_code": code}))
+
+        # first task succeeds, second gets cancelled mid-flight
+        with patch("services.cancel_expired_order", new_callable=AsyncMock) as mock_cancel:
+            mock_cancel.side_effect = [True, asyncio.CancelledError()]
+            with pytest.raises(asyncio.CancelledError):
+                await process_expired_orders(redis_client)
+
+        queued = set(await redis_client.zrange(ORDER_TIMEOUT_QUEUE_KEY, 0, -1))
+        assert queued == {tasks[1], tasks[2]}
+
+    async def test_worker_runs_reconcile_on_startup(self, redis_client):
+        with patch("services.reconcile_stale_orders", new_callable=AsyncMock) as mock_rec, \
+                patch("services.process_expired_orders", new_callable=AsyncMock):
+            worker = asyncio.create_task(
+                run_timeout_worker(redis_client, poll_interval=0.01, reconcile_interval=3600)
+            )
+            await asyncio.sleep(0.05)
+            worker.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await worker
+        # once at startup, not again within the interval
+        assert mock_rec.await_count == 1
+
+
+class TestReconcileStaleOrders:
+    async def test_cancels_stale_pending_and_releases_seat(self, db_session, redis_client):
+        """Orders the queue never handled (redis lost, dead-lettered) get cancelled from the db side."""
+        user = await _create_test_user(db_session)
+        flight = await _create_test_flight(db_session)
+        now = datetime.now(timezone.utc)
+        stale = Order(id=uuid.uuid4(), user_id=user.id, flight_id=flight.id, seat_code="2A",
+                      status=OrderStatus.PENDING, created_at=now - timedelta(minutes=10))
+        fresh = Order(id=uuid.uuid4(), user_id=user.id, flight_id=flight.id, seat_code="2B",
+                      status=OrderStatus.PENDING, created_at=now)
+        paid = Order(id=uuid.uuid4(), user_id=user.id, flight_id=flight.id, seat_code="2C",
+                     status=OrderStatus.CONFIRMED, created_at=now - timedelta(minutes=10))
+        db_session.add_all([stale, fresh, paid])
+        await db_session.commit()
+
+        seat_key = f"flight:{flight.id}:seats"
+        await redis_client.hset(seat_key, mapping={
+            "2A": SeatState.LOCKED, "2B": SeatState.LOCKED, "2C": SeatState.LOCKED,
+        })
+        dead_task = json.dumps({"order_id": str(stale.id), "flight_id": str(flight.id), "seat_code": "2A"})
+        await redis_client.zadd(ORDER_TIMEOUT_DEAD_KEY, {dead_task: 0})
+
+        cancelled = await reconcile_stale_orders(redis_client, db=db_session)
+        assert cancelled == 1
+
+        for o in (stale, fresh, paid):
+            await db_session.refresh(o)
+        assert stale.status == OrderStatus.CANCELLED
+        assert fresh.status == OrderStatus.PENDING
+        assert paid.status == OrderStatus.CONFIRMED
+
+        assert await redis_client.hget(seat_key, "2A") == SeatState.AVAILABLE
+        assert await redis_client.hget(seat_key, "2B") == SeatState.LOCKED
+        assert await redis_client.hget(seat_key, "2C") == SeatState.LOCKED
+        assert await redis_client.zscore(ORDER_TIMEOUT_DEAD_KEY, dead_task) is None
 
 
 class TestPayOrder:
@@ -612,6 +684,28 @@ class TestPayOrder:
         # seat marked taken in postgres
         await db_session.refresh(seat)
         assert seat.status == 1
+
+    async def test_pay_order_past_timeout_raises_even_if_still_pending(self, db_session):
+        """Expiry must not depend on the worker: a pending order past the timeout can't be paid."""
+        user = await _create_test_user(db_session)
+        flight = await _create_test_flight(db_session)
+        await _create_test_seat(db_session, flight.id, "3C")
+        order = Order(
+            id=uuid.uuid4(),
+            user_id=user.id,
+            flight_id=flight.id,
+            seat_code="3C",
+            status=OrderStatus.PENDING,
+            created_at=datetime.now(timezone.utc) - timedelta(minutes=5),
+        )
+        db_session.add(order)
+        await db_session.commit()
+
+        with pytest.raises(InvalidOrderStatusException):
+            await pay_order(db_session, order.id, user.id)
+
+        await db_session.refresh(order)
+        assert order.status == OrderStatus.PENDING
 
     async def test_pay_order_not_found_raises(self, db_session):
         user = await _create_test_user(db_session)

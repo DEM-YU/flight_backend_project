@@ -35,8 +35,12 @@ _ORDER_TIMEOUT_SECONDS = 60
 _ORDER_TIMEOUT_RETRY_DELAY = 5
 _ORDER_TIMEOUT_MAX_RETRIES = 3
 _SEAT_RELEASE_MAX_RETRIES = 3
+# db sweep for pending orders the queue missed (redis data loss, crash, dead-lettered)
+_RECONCILE_INTERVAL = 60
+_RECONCILE_GRACE_SECONDS = 30
 
 ORDER_TIMEOUT_QUEUE_KEY = "order:timeout:zset"
+ORDER_TIMEOUT_DEAD_KEY = "order:timeout:dead"
 
 # pop expired tasks from zset and remove them at the same time
 ZPOPMIN_BY_SCORE_SCRIPT = """
@@ -513,7 +517,7 @@ async def process_expired_orders(
         return 0
 
     processed = 0
-    for raw_task in due_orders:
+    for i, raw_task in enumerate(due_orders):
         try:
             task = json.loads(raw_task)
             await cancel_expired_order(
@@ -523,6 +527,14 @@ async def process_expired_orders(
             retry_key = f"order:timeout:retry:{task['order_id']}"
             await redis.delete(retry_key)
             processed += 1
+        except asyncio.CancelledError:
+            # shutting down: put the current and remaining tasks back so they aren't lost.
+            # cancel_expired_order is CAS-guarded, so re-running a half-done task is safe
+            remaining = due_orders[i:]
+            now_ts = datetime.now(timezone.utc).timestamp()
+            await redis.zadd(ORDER_TIMEOUT_QUEUE_KEY, {t: now_ts for t in remaining})
+            logger.warning("Worker cancelled, re-queued %d unprocessed timeout tasks", len(remaining))
+            raise
         except Exception:
             logger.error(
                 "Failed to process timeout task %s, retrying",
@@ -545,10 +557,17 @@ async def process_expired_orders(
                         _ORDER_TIMEOUT_RETRY_DELAY,
                     )
                 else:
+                    # move out of the hot queue but keep it; reconcile_stale_orders
+                    # will cancel the order from the db side once it is reachable
+                    await redis.zadd(
+                        ORDER_TIMEOUT_DEAD_KEY,
+                        {raw_task: datetime.now(timezone.utc).timestamp()},
+                    )
                     logger.critical(
-                        "Order %s cancellation exceeded max retries (%d). Dropping task to prevent poison pill.",
+                        "Order %s failed %d times, moved to %s",
                         task["order_id"],
                         _ORDER_TIMEOUT_MAX_RETRIES,
+                        ORDER_TIMEOUT_DEAD_KEY,
                     )
             except Exception:
                 logger.error("Failed to re-queue failed order task %s", raw_task, exc_info=True)
@@ -556,14 +575,65 @@ async def process_expired_orders(
     return processed
 
 
+async def reconcile_stale_orders(
+    redis: aioredis.Redis,
+    db: AsyncSession | None = None,
+    batch_size: int = 100,
+) -> int:
+    # cancel pending orders past timeout that the redis queue never handled
+    cutoff = datetime.now(timezone.utc) - timedelta(
+        seconds=_ORDER_TIMEOUT_SECONDS + _RECONCILE_GRACE_SECONDS
+    )
+    stmt = (
+        select(Order.id, Order.flight_id, Order.seat_code)
+        .where(Order.status == OrderStatus.PENDING, Order.created_at < cutoff)
+        .order_by(Order.created_at)
+        .limit(batch_size)
+    )
+    if db is not None:
+        rows = (await db.execute(stmt)).all()
+    else:
+        async with AsyncSessionLocal() as session:
+            rows = (await session.execute(stmt)).all()
+
+    cancelled = 0
+    for order_id, flight_id, seat_code in rows:
+        try:
+            if await cancel_expired_order(
+                redis, str(order_id), str(flight_id), seat_code, db=db
+            ):
+                cancelled += 1
+            task = json.dumps({
+                "order_id": str(order_id),
+                "flight_id": str(flight_id),
+                "seat_code": seat_code,
+            })
+            await redis.zrem(ORDER_TIMEOUT_DEAD_KEY, task)
+        except Exception:
+            logger.error("Reconcile failed for stale order %s", order_id, exc_info=True)
+
+    if rows:
+        logger.warning(
+            "Reconcile sweep found %d stale pending orders, cancelled %d", len(rows), cancelled
+        )
+    return cancelled
+
+
 async def run_timeout_worker(
     redis: aioredis.Redis,
     poll_interval: float = 1.0,
+    reconcile_interval: float = _RECONCILE_INTERVAL,
 ) -> None:
     logger.info("Timeout worker started")
+    loop = asyncio.get_running_loop()
+    # -inf so the first iteration (startup) runs a sweep
+    last_reconcile = float("-inf")
     try:
         while True:
             try:
+                if loop.time() - last_reconcile >= reconcile_interval:
+                    last_reconcile = loop.time()
+                    await reconcile_stale_orders(redis)
                 await process_expired_orders(redis)
             except asyncio.CancelledError:
                 break
@@ -590,10 +660,16 @@ async def pay_order(
     if order.user_id != user_id:
         raise OrderForbiddenException("You do not have permission to pay for this order.")
 
-    # only update to confirmed if order is still pending
+    # only confirm if still pending and not past the timeout,
+    # so payment doesn't depend on the worker having cancelled it yet
+    expire_before = datetime.now(timezone.utc) - timedelta(seconds=_ORDER_TIMEOUT_SECONDS)
     stmt = (
         update(Order)
-        .where(Order.id == order_id, Order.status == OrderStatus.PENDING)
+        .where(
+            Order.id == order_id,
+            Order.status == OrderStatus.PENDING,
+            Order.created_at > expire_before,
+        )
         .values(status=OrderStatus.CONFIRMED)
     )
     result = await db.execute(stmt)

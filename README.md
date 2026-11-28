@@ -140,10 +140,10 @@ sequenceDiagram
 ```
 
 ### 2. Pay vs. cancel
-Pay, timeout cancel and user cancel all run a conditional update (`UPDATE orders SET status = ... WHERE id = :id AND status = 'Pending'`) and check the rowcount, so only one of them can win. The worker only releases the seat if its update changed a row, so a paid seat can't be reopened. User cancel also removes the task from the timeout queue and releases the seat with three retries (`release_seat_with_retry`). After a successful payment the seat is set to locked in Redis and the task is removed from the queue with `ZREM`.
+Pay, timeout cancel and user cancel all run a conditional update (`UPDATE orders SET status = ... WHERE id = :id AND status = 'Pending'`) and check the rowcount, so only one of them can win. Pay also requires `created_at` within 60 seconds, so an expired order gets `409` even if the worker hasn't cancelled it yet. The worker only releases the seat if its update changed a row, so a paid seat can't be reopened. User cancel also removes the task from the timeout queue and releases the seat with three retries (`release_seat_with_retry`). After a successful payment the seat is set to locked in Redis and the task is removed from the queue with `ZREM`.
 
 ### 3. Timeout Delay Queue
-Unpaid orders go into a Redis sorted set (`order:timeout:zset`) with score = now + 60s. A worker polls it and pops due tasks with a Lua script (`ZRANGEBYSCORE` + `ZREM`), so two workers never get the same task. If the DB cancel fails, the task is re-queued with a 5s delay, up to three times. Releasing a seat (from the worker or a user cancel) is retried three times with backoff (`release_seat_with_retry`) before it's logged. No in-memory timers, so nothing is lost on restart; cancellation can be up to ~1s late.
+Unpaid orders go into a Redis sorted set (`order:timeout:zset`) with score = now + 60s. A worker polls it and pops due tasks with a Lua script (`ZRANGEBYSCORE` + `ZREM`), so two workers never get the same task. If the DB cancel fails, the task is re-queued with a 5s delay, up to three times, then moved to a dead-letter set (`order:timeout:dead`). On shutdown, tasks already popped are put back. Since the queue only lives in Redis, the worker also sweeps the DB at startup and every 60s and cancels `Pending` orders older than the timeout plus 30s, which covers dead-lettered tasks, lost Redis data and orders whose task was never queued. Releasing a seat is retried three times (1s, then 2s, `release_seat_with_retry`) before it's logged for manual cleanup. No in-memory timers, so nothing is lost on restart; cancellation can be up to ~1s late.
 
 ```mermaid
 graph TD
@@ -152,6 +152,8 @@ graph TD
     C -->|Due Task Popped| D["Execute conditional update: UPDATE orders SET status='Cancelled' WHERE id=:id AND status='Pending'"]
     D -->|DB Exception: transient error| I["Re-queue to Redis ZSet with 5s delay: max 3 retries"]
     I --> B
+    I -->|Retries exhausted| J["Move to dead-letter ZSet: order:timeout:dead"]
+    K["Reconcile sweep: startup + every 60s"] -->|"Pending AND created_at < now - 90s"| D
     D -->|rowcount == 0: already paid or cancelled| E[Discard - Skip seat release]
     D -->|rowcount == 1: cancelled successfully| F["Release Redis seat lock: HSET status=0"]
     F -->|Success| G[Seat released to available]
@@ -184,7 +186,7 @@ Each mode was run once locally; numbers vary between runs. Single-seat runs (`re
 
 ## Known Limitations
 
-1. **Crashes between steps.** If the process is killed after locking in Redis but before the commit, the seat stays locked with no order. If it's killed after the commit but before the timeout task is queued, the order stays `Pending` with nothing to cancel it. The `try/except` rollback only covers errors in a live process, so this needs a reconciliation job or a periodic sweep.
+1. **Crashes between steps.** If the process is killed after locking in Redis but before the commit, the seat stays locked with no order. If it's killed after the commit but before the timeout task is queued, the order stays `Pending` until the reconcile sweep cancels it (at startup and every 60s, once it's older than 90s). A Redis lock with no order isn't reconciled; it stays until the seat map TTL (`SEAT_MAP_CACHE_TTL`, 7200s) expires.
 2. **Worker runs in the API process.** It's an `asyncio` task in the web server. Several instances are safe (atomic dequeue), but it can't be scaled or monitored separately.
 3. **No migrations.** Tables and the partial unique index are created at startup; no Alembic.
 4. **No mutex on seat map rebuilds.** The rebuild uses `HSETNX` so it won't overwrite locks, but there's no singleflight: a spike on an uncached flight sends many queries to PostgreSQL until the key exists.
