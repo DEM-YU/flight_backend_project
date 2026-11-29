@@ -133,7 +133,7 @@ class FlightSeatMapResponse(BaseModel):
 
 class ReserveRequest(BaseModel):
     flight_id: uuid.UUID
-    seat_code: str
+    seat_code: str = Field(max_length=8)
 
 
 class OrderResponse(BaseModel):

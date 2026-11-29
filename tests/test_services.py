@@ -405,6 +405,20 @@ class TestReserveSeat:
 
         assert await redis_client.hget(seat_key, "1A") == SeatState.LOCKED
 
+    async def test_reserve_rejects_long_seat_code(self, async_client, db_session):
+        user = await _create_test_user(db_session)
+        token = jwt.encode(
+            {"sub": str(user.id), "type": "access"},
+            settings.JWT_SECRET_KEY,
+            algorithm=settings.JWT_ALGORITHM,
+        )
+        resp = await async_client.post(
+            "/api/v1/orders/reserve",
+            json={"flight_id": str(uuid.uuid4()), "seat_code": "X" * 9},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert resp.status_code == 422
+
     async def test_database_partial_unique_index_prevents_duplicate_active_orders(
         self, db_session, redis_client
     ):

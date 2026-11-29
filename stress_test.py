@@ -336,7 +336,7 @@ def parse_args() -> argparse.Namespace:
         "-n", "--concurrency",
         type=int,
         default=None,
-        help="Override concurrency number (default: regular=50, extreme=1000, pool-exhaust=60)",
+        help="Override concurrency number (default: regular=50, extreme=1000, flash-sale=1000, breakdown=3000, pool-exhaust=60)",
     )
     parser.add_argument(
         "-s", "--seat",
@@ -360,7 +360,7 @@ def parse_args() -> argparse.Namespace:
         "-t", "--timeout",
         type=float,
         default=None,
-        help="Request timeout in seconds (default: regular=5.0s, extreme=2.0s, pool-exhaust=5.0s)",
+        help="Request timeout in seconds (default: regular=5.0s, extreme=2.0s, flash-sale=5.0s, breakdown=1.5s, pool-exhaust=6.0s)",
     )
     parser.add_argument(
         "--reset-only",

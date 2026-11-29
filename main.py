@@ -19,6 +19,7 @@ from database import engine, get_db, get_redis, redis_pool, settings
 from models import Base
 from services import BookingDomainException, run_timeout_worker
 
+logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 
