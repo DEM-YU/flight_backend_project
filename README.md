@@ -210,7 +210,13 @@ graph TD
 
 ### Concurrency Benchmark Results
 
-Measured locally on an M4 Mac, one uvicorn worker, no `--reload`:
+Measured locally on an M4 Mac, one uvicorn worker, no `--reload`. To reproduce, start the server and seed data (Option B), then run:
+
+```bash
+python stress_test.py -m flash-sale   # modes: regular, extreme, flash-sale, pool-exhaust, breakdown
+```
+
+The script signs its own tokens with `JWT_SECRET_KEY`, so it must use the same `.env` as the server. Before each run it deletes existing orders on the test flight (only the target seat in single-seat modes) and resets those seats in Redis.
 
 | Mode | Requests | 201 | 409 | 503 | Timeout | P50 (ms) | P99 (ms) |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -222,7 +228,7 @@ Measured locally on an M4 Mac, one uvicorn worker, no `--reload`:
 
 - Each mode was run once; numbers vary between runs.
 - Single-seat runs: exactly 1 success, the rest rejected in Redis. Flash-sale: all 50 seats sold, 0 duplicate orders in PostgreSQL.
-- Breakdown (1.5s client timeout): 1,314 timeouts, and 1,000 503s once requests went past `REDIS_MAX_CONNECTIONS=2000`. This is roughly where one worker process tops out.
+- Breakdown (1.5s client timeout): 1,314 timeouts, and 1,000 503s once requests went past `REDIS_MAX_CONNECTIONS=2000`. This is roughly where one worker process tops out. The 0 in the 201 column most likely means the one seat was reserved on the server, but the response arrived after the client timeout and was counted as a timeout.
 
 ## Known Limitations
 
